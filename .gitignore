@@ -1,0 +1,55 @@
+# Build directories
+build/
+hypersplit/
+
+# Compiled binaries
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+
+# Test executables
+test_*
+example_*
+debug_*
+verify_*
+basic_usage
+benchmark
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.cmake
+!CMakeLists.txt
+
+# Dependency files
+*.d
+
+# Performance profiling data
+perf.data
+perf.data.old
+*.data
+
+# Shell script outputs (optional, uncomment if needed)
+# *.sh
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Temporary files
+*.tmp
+*.log
+*.bak
+
+# Object files in source directory
+src/*.o
+tests/*.o
+examples/*.o
