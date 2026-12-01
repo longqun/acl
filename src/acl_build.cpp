@@ -1,0 +1,800 @@
+/*
+ * Portions based on DPDK ACL v25.11.
+ * Copyright (c) 2010-2014 Intel Corporation. BSD-3-Clause, see LICENSE.
+ */
+#include "acl_internal.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <new>
+#include <stdexcept>
+#include <type_traits>
+
+namespace cppacl::detail {
+
+ByteMask ByteMask::interval(unsigned first, unsigned last) {
+    ByteMask result{};
+    for (unsigned byte = 0; byte < alphabet_size; ++byte) {
+        if (byte >= first && byte <= last) result.set(byte);
+    }
+    return result;
+}
+
+ByteMask ByteMask::matching(unsigned value, unsigned mask) {
+    ByteMask result{};
+    value &= mask;
+    for (unsigned byte = 0; byte < alphabet_size; ++byte) {
+        if ((byte & mask) == value) result.set(byte);
+    }
+    return result;
+}
+
+bool ByteMask::empty() const {
+    uint32_t combined = 0;
+    for (auto word : words) combined |= word;
+    return combined == 0;
+}
+
+unsigned ByteMask::intersection(const ByteMask &other, ByteMask &common) const {
+    uint32_t left = 0;
+    uint32_t right = 0;
+    uint32_t overlap = 0;
+    for (unsigned i = 0; i < words.size(); ++i) {
+        common.words[i] = words[i] & other.words[i];
+        left |= words[i] ^ common.words[i];
+        right |= other.words[i] ^ common.words[i];
+        overlap |= common.words[i];
+    }
+    return (left ? LeftOutside : 0u) | (right ? RightOutside : 0u) | (overlap ? Overlap : 0u);
+}
+
+bool ByteMask::remove(const ByteMask &other) {
+    uint32_t remaining = 0;
+    for (unsigned i = 0; i < words.size(); ++i) {
+        words[i] &= ~other.words[i];
+        remaining |= words[i];
+    }
+    return remaining != 0;
+}
+
+void ByteMask::include(const ByteMask &other) {
+    for (unsigned i = 0; i < words.size(); ++i) words[i] |= other.words[i];
+}
+
+namespace {
+
+uint64_t field_maximum(unsigned width) {
+    return UINT64_MAX >> (64 - width);
+}
+
+unsigned field_wildness(FieldType type, unsigned width, FieldValue field) {
+    const auto maximum = field_maximum(width);
+    double wildness;
+    switch (type) {
+        case FieldType::Mask:
+            if (field.mask_range > width) throw std::invalid_argument("ACL prefix length exceeds field width");
+            wildness = double(width - field.mask_range) / width;
+            break;
+        case FieldType::Bitmask:
+            wildness = double(width - __builtin_popcountll(field.mask_range & maximum)) / width;
+            break;
+        case FieldType::Range: {
+            const auto first = field.value & maximum;
+            const auto limit = field.mask_range & maximum;
+            if (first > limit) throw std::invalid_argument("reversed ACL field range");
+            // DPDK computes the percentage in double, including rounding
+            // nearly unrestricted 64-bit ranges to 100.
+            wildness = double(limit - first) / double(maximum);
+            break;
+        }
+        default:
+            throw std::invalid_argument("unknown ACL field type");
+    }
+    return static_cast<unsigned>(wildness * 100);
+}
+
+FieldValue normalize_field(FieldType type, unsigned width, FieldValue field) {
+    const auto maximum = field_maximum(width);
+    if (type == FieldType::Mask && field.mask_range) {
+        field.mask_range = UINT64_MAX << (width - field.mask_range);
+    }
+    return {field.value & maximum, field.mask_range & maximum};
+}
+
+} // namespace
+
+Field make_field(FieldType type, unsigned size, uint64_t value, uint64_t limit) {
+    const auto wildness = field_wildness(type, size * 8, {value, limit});
+    const auto field = normalize_field(type, size * 8, {value, limit});
+    return {type, size, field.value, field.mask_range, wildness};
+}
+
+namespace {
+
+constexpr unsigned min_growth = 0x800;
+constexpr unsigned max_growth = 0x4000;
+constexpr unsigned edge_block = 32;
+
+class Pool {
+    struct alignas(8) Block {
+        Block *next;
+        std::byte *cursor;
+        std::size_t remaining;
+    };
+    struct Free { Free *next; };
+    struct Bin {
+        std::size_t size = 0;
+        Free *head = nullptr;
+    };
+
+    static constexpr std::size_t block_bytes = 0x800000;
+    static constexpr std::size_t alignment = 8;
+
+public:
+    Pool() = default;
+    Pool(const Pool &) = delete;
+    Pool &operator=(const Pool &) = delete;
+
+    ~Pool() {
+        while (block_) {
+            auto *next = block_->next;
+            std::free(block_);
+            block_ = next;
+        }
+    }
+
+    std::byte *scratch(std::size_t bytes) {
+        static_assert(sizeof(Block) % alignment == 0);
+        if (bytes > std::numeric_limits<std::size_t>::max() - sizeof(Block) - alignment) {
+            throw std::bad_alloc();
+        }
+        bytes = align_to(bytes, alignment);
+        if (!block_ || bytes > block_->remaining) {
+            const auto size = std::max(bytes, block_bytes);
+            auto *memory = static_cast<std::byte *>(std::calloc(1, sizeof(Block) + size));
+            if (!memory) throw std::bad_alloc();
+            block_ = ::new (memory) Block{block_, memory + sizeof(Block), size};
+        }
+        auto *result = block_->cursor;
+        block_->cursor += bytes;
+        block_->remaining -= bytes;
+        return result;
+    }
+
+    Node *node() {
+        auto *node = free_nodes_;
+        if (node) {
+            free_nodes_ = node->next_free;
+            std::memset(node, 0, sizeof(*node));
+        } else {
+            node = construct<Node>(scratch(sizeof(Node)), 1);
+        }
+        node->encoded = unresolved;
+        return node;
+    }
+
+    MatchResult *match() { return allocate<MatchResult>(1); }
+    Edge *edges(unsigned count) { return allocate<Edge>(count); }
+
+    void recycle(Node *node) {
+        node->next_free = free_nodes_;
+        free_nodes_ = node;
+    }
+    void recycle(MatchResult *match) { recycle_block(match, sizeof(*match)); }
+    void recycle(Edge *edges, unsigned count) { recycle_block(edges, sizeof(*edges) * count); }
+
+private:
+    static void *take(Free *&head) {
+        auto *block = head;
+        head = block->next;
+        return block;
+    }
+
+    static void put(void *block, Free *&head) { head = ::new (block) Free{head}; }
+
+    template <typename T>
+    static T *construct(void *memory, unsigned count) {
+        static_assert(alignof(T) <= alignment && std::is_trivial_v<T>);
+        auto *out = static_cast<T *>(memory);
+        // Start the object lifetimes in storage already zeroed by calloc or memset.
+        std::uninitialized_default_construct_n(out, count);
+        return out;
+    }
+
+    template <typename T>
+    T *allocate(unsigned count) {
+        const auto bytes = sizeof(T) * count;
+        for (auto &bin : bins_) {
+            if (bin.size == bytes && bin.head) {
+                auto *block = take(bin.head);
+                std::memset(block, 0, bytes);
+                return construct<T>(block, count);
+            }
+        }
+        return construct<T>(scratch(bytes), count);
+    }
+
+    void recycle_block(void *block, std::size_t bytes) {
+        for (auto &bin : bins_) {
+            if (bin.size == bytes) {
+                put(block, bin.head);
+                return;
+            }
+        }
+        for (auto &bin : bins_) {
+            if (bin.size == 0) {
+                bin = {bytes, ::new (block) Free{nullptr}};
+                return;
+            }
+        }
+    }
+
+    Block *block_ = nullptr;
+    Node *free_nodes_ = nullptr;
+    std::array<Bin, 16> bins_{};
+};
+
+struct BuildConfig {
+    std::array<FieldDef, acl_max_fields> fields{};
+    unsigned count = 0;
+};
+
+struct BuildRule {
+    BuildRule *next = nullptr;
+    BuildConfig *config = nullptr;
+    const Rule *extension = nullptr;
+    const std::byte *record = nullptr;
+    uint32_t *wildness = nullptr;
+};
+
+BuildConfig wrapper_config(const Layout &layout, const Rule &rule) {
+    BuildConfig config;
+    config.fields[config.count++] = {FieldType::Bitmask, 1, 0, 0, layout.first_offset};
+    uint8_t input_index = 1;
+    const auto padding_field = static_cast<uint8_t>(rule.fields.size() + 1);
+    for (const auto &group : layout.groups) {
+        auto offset = group.offset;
+        for (unsigned i = 0; i < group.field_count; ++i) {
+            const auto index = group.fields[i];
+            const auto size = static_cast<uint8_t>(rule.fields[index].size);
+            config.fields[config.count++] = {FieldType::Range, size,
+                                            static_cast<uint8_t>(index + 1), input_index, offset};
+            offset += size;
+        }
+        const auto padding = group.size - (offset - group.offset);
+        if (padding) {
+            config.fields[config.count++] = {FieldType::Bitmask, static_cast<uint8_t>(padding),
+                                            padding_field, input_index, offset};
+        }
+        ++input_index;
+    }
+    return config;
+}
+
+constexpr std::array<uint32_t, 5> wild_limits{0, 25, 50, 75, 100};
+
+struct FieldTally {
+    std::array<uint32_t, wild_limits.size()> counts{};
+    uint32_t wildcard_tail = 0;
+    bool deactivated = false;
+};
+
+void prune_fields(const BuildRule *rules, BuildConfig &config) {
+    std::array<FieldTally, acl_max_fields> tally{};
+    for (auto *rule = rules; rule; rule = rule->next) {
+        for (unsigned i = 0; i < config.count; ++i) {
+            auto &counts = tally[i].counts;
+            const auto wildness = rule->wildness[config.fields[i].field_index];
+            ++counts.front();
+            for (unsigned n = 1; n < wild_limits.size(); ++n) {
+                if (wildness >= wild_limits[n]) ++counts[n];
+            }
+        }
+        for (unsigned i = config.count - 1; i > 0; --i) {
+            if (rule->wildness[config.fields[i].field_index] != 100) break;
+            ++tally[i].wildcard_tail;
+        }
+    }
+
+    unsigned start = 0;
+    bool deactivate = false;
+    for (unsigned i = 1; i < config.count; ++i) {
+        if (config.fields[i].input_index != config.fields[i - 1].input_index) {
+            for (unsigned n = start; n < i; ++n) tally[n].deactivated = deactivate;
+            start = i;
+            deactivate = true;
+        }
+        const auto &counts = tally[i].counts;
+        if (counts.back() != counts.front()) deactivate = false;
+    }
+    for (unsigned i = start; i < config.count; ++i) tally[i].deactivated = deactivate;
+
+    unsigned active = 0;
+    for (unsigned i = 0; i < config.count; ++i) {
+        if (tally[i].deactivated) continue;
+        config.fields[active++] = config.fields[i];
+    }
+    config.count = active;
+}
+
+bool precedes(const BuildRule &left, const BuildRule &right) {
+    const auto &config = *left.config;
+    for (unsigned i = 1; i < config.count; ++i) {
+        const auto field = config.fields[i].field_index;
+        if (left.wildness[field] != right.wildness[field]) {
+            return left.wildness[field] > right.wildness[field];
+        }
+    }
+    return true;
+}
+
+BuildRule *sort_rules(BuildRule *head) {
+    if (!head || !head->next) return head;
+    auto *slow = head;
+    for (auto *fast = head->next; fast && fast->next; fast = fast->next->next) slow = slow->next;
+    auto *second = std::exchange(slow->next, nullptr);
+    auto *left = sort_rules(head);
+    auto *right = sort_rules(second);
+
+    BuildRule *sorted = nullptr;
+    auto **last = &sorted;
+    while (left && right) {
+        auto *&chosen = precedes(*left, *right) ? left : right;
+        *last = chosen;
+        last = &chosen->next;
+        chosen = chosen->next;
+    }
+    *last = left ? left : right;
+    return sorted;
+}
+
+class Builder {
+public:
+    explicit Builder(unsigned categories) : categories_(categories) {}
+
+    std::byte *scratch(std::size_t bytes) { return pool_.scratch(bytes); }
+
+    RuntimeIndex build(BuildRule *rules, unsigned growth, std::size_t max_bytes,
+                       const IndexAllocation &allocation) {
+        std::array<BuildTrie, max_tries> tries;
+        unsigned count = 0;
+        while (rules) {
+            auto candidate = build_one(rules, growth);
+            BuildRule *remaining = nullptr;
+            if (candidate.last) {
+                if (count + 1 == tries.size()) throw std::length_error("ACL exceeds eight Tries");
+                remaining = std::exchange(candidate.last->next, nullptr);
+                free_node(candidate.trie.root);
+
+                // Both branches start with the configuration already
+                // pruned for their common rule set.
+                auto *config = ::new (scratch(sizeof(BuildConfig))) BuildConfig(*rules->config);
+                for (auto *rule = remaining; rule; rule = rule->next) rule->config = config;
+                candidate = build_one(rules, std::numeric_limits<int32_t>::max());
+                assert(!candidate.last);
+            }
+            tries[count++] = candidate.trie;
+            rules = remaining;
+        }
+        return generate_index(tries.data(), count, max_bytes, allocation);
+    }
+
+private:
+    struct Candidate {
+        BuildTrie trie;
+        BuildRule *last = nullptr;
+    };
+
+    Candidate build_one(BuildRule *&rules, unsigned growth) {
+        auto &config = *rules->config;
+        prune_fields(rules, config);
+        rules = sort_rules(rules);
+
+        Candidate candidate;
+        auto &trie = candidate.trie;
+        unsigned previous_group = alphabet_size;
+        for (unsigned i = 0; i < config.count; ++i) {
+            const auto &field = config.fields[i];
+            if (field.input_index == previous_group) continue;
+            previous_group = field.input_index;
+            trie.offsets[trie.offset_size++] = field.offset;
+            if (field.size == 8) trie.offsets[trie.offset_size++] = field.offset + 4;
+        }
+        trie.root = make_node();
+        auto *previous = rules;
+        for (auto *rule = rules; rule; rule = rule->next) {
+            if (insert(trie.root, *rule) > growth) {
+                candidate.last = previous;
+                break;
+            }
+            previous = rule;
+        }
+        return candidate;
+    }
+
+    void release(Node *node) {
+        assert(node->references);
+        if (--node->references == 0) free_node(node);
+    }
+
+    void free_node(Node *node) {
+        assert(node->references == 0);
+        for (unsigned i = 0; i < node->edge_count; ++i) {
+            if (auto *child = node->edges[i].child) release(child);
+        }
+        if (node->match) pool_.recycle(node->match);
+        if (node->capacity) pool_.recycle(node->edges, node->capacity);
+        pool_.recycle(node);
+        --live_nodes_;
+    }
+
+    Node *make_node() {
+        ++live_nodes_;
+        return pool_.node();
+    }
+
+    void reserve(Node *node, unsigned count) {
+        if (count <= node->capacity) return;
+        const unsigned capacity = align_to(count, edge_block);
+        assert(capacity <= 2 * alphabet_size);
+        auto *edges = pool_.edges(capacity);
+        if (node->capacity) {
+            std::memcpy(edges, node->edges, node->edge_count * sizeof(*edges));
+            pool_.recycle(node->edges, node->capacity);
+        }
+        node->edges = edges;
+        node->capacity = capacity;
+    }
+
+    Node *copy_node(Node *node) {
+        auto *out = make_node();
+        out->bytes = node->bytes;
+        if (node->edge_count) {
+            reserve(out, node->capacity);
+            out->edge_count = node->edge_count;
+            for (unsigned i = 0; i < out->edge_count; ++i) {
+                if (!node->edges[i].child) continue;
+                out->edges[i] = node->edges[i];
+                ++out->edges[i].child->references;
+            }
+        }
+        if (node->match) {
+            out->match = pool_.match();
+            *out->match = *node->match;
+        }
+        return out;
+    }
+
+    void add_edge(Node *node, const ByteMask &bytes, Node *child) {
+        // Coalesce by child across all live edges. The starting slot applies
+        // only to insertion, so merge can still visit its original edges.
+        for (unsigned i = 0; i < node->edge_count; ++i) {
+            if (node->edges[i].child == child) {
+                node->edges[i].bytes.include(bytes);
+                node->bytes.include(bytes);
+                return;
+            }
+        }
+
+        reserve(node, node->edge_count + 1);
+        auto slot = node->min_add;
+        while (node->edges[slot].child) ++slot;
+        node->edges[slot] = {bytes, child};
+        node->edge_count = std::max(node->edge_count, slot + 1);
+        node->bytes.include(bytes);
+        ++child->references;
+    }
+
+    static void trim_edges(Node *node) {
+        while (node->edge_count && !node->edges[node->edge_count - 1].child) --node->edge_count;
+    }
+
+    static void compact(Node *node) {
+        trim_edges(node);
+        for (unsigned i = node->min_add; i + 1 < node->edge_count; ++i) {
+            if (node->edges[i].child) continue;
+            auto &last = node->edges[node->edge_count - 1];
+            node->edges[i] = last;
+            last.child = nullptr;
+            trim_edges(node);
+        }
+    }
+
+    Node *merge_leaf(Node *a, Node *b) {
+        bool uses_a = false;
+        bool uses_b = false;
+        for (unsigned category = 0; category < categories_; ++category) {
+            uses_a |= a->match->priorities[category] > b->match->priorities[category];
+            uses_b |= a->match->priorities[category] < b->match->priorities[category];
+        }
+        if (!uses_b) return a;
+        if (!uses_a) return b;
+        auto *result = copy_node(a);
+        auto &match = *result->match;
+        for (unsigned category = 0; category < categories_; ++category) {
+            if (match.priorities[category] < b->match->priorities[category]) {
+                match.priorities[category] = b->match->priorities[category];
+                match.values[category] = b->match->values[category];
+            }
+        }
+        return result;
+    }
+
+    // Root merges consume the mini-Trie; recursive merges return a node to link.
+    Node *merge(Node *a, Node *b, bool root = false) {
+        assert(a != b);
+        if (a->match) return merge_leaf(a, b);
+        auto *node = root ? a : copy_node(a);
+        ByteMask overlap;
+        const auto intersection = node->bytes.intersection(b->bytes, overlap);
+        const auto original = node->edge_count;
+        unsigned retained_a = original;
+        bool uses_b = false;
+
+        if (intersection & Overlap) {
+            const auto original_b = b->edge_count;
+            const auto min_add_b = std::exchange(b->min_add, original_b);
+            const auto min_add_c = std::exchange(node->min_add, original);
+            for (unsigned i = 0; i < original; ++i) {
+                auto *source = node->edges[i].child;
+                if (!source) {
+                    --retained_a;
+                    continue;
+                }
+                for (unsigned j = 0; j < original_b; ++j) {
+                    const auto &other = b->edges[j];
+                    if (!other.child || source == other.child) continue;
+                    ByteMask common;
+                    if (!(node->edges[i].bytes.intersection(other.bytes, common) & Overlap)) continue;
+
+                    auto *child = merge(source, other.child);
+                    if (child == source) continue;
+                    uses_b = true;
+                    retained_a += child != other.child;
+                    add_edge(node, common, child);
+
+                    auto &updated = node->edges[i];
+                    if (!updated.bytes.remove(common)) {
+                        release(std::exchange(updated.child, nullptr));
+                        --retained_a;
+                        break;
+                    }
+                }
+            }
+            node->min_add = min_add_c;
+            compact(node);
+            b->min_add = min_add_b;
+            compact(b);
+        }
+
+        if (intersection & RightOutside) {
+            uses_b = true;
+            for (unsigned j = 0; j < b->edge_count; ++j) {
+                const auto &other = b->edges[j];
+                auto remainder = other.bytes;
+                if (remainder.remove(overlap)) add_edge(node, remainder, other.child);
+            }
+        }
+        if (!root && (!uses_b || retained_a == 0)) {
+            free_node(node);
+            node = uses_b ? b : a;
+        }
+        if (root) free_node(b);
+        return node;
+    }
+
+    Node *add_branch(Node *root, const ByteMask &bytes) {
+        auto *child = make_node();
+        add_edge(root, bytes, child);
+        return child;
+    }
+
+    void add_middle(Node *root, Node *end, unsigned size, unsigned low, unsigned high) {
+        root = add_branch(root, ByteMask::interval(low, high));
+        while (--size > 1) root = add_branch(root, ByteMask::interval(0, alphabet_size - 1));
+        add_edge(root, ByteMask::interval(0, alphabet_size - 1), end);
+    }
+
+    void add_bound(Node *root, Node *end, unsigned size, uint64_t value, bool lower) {
+        if (size == 1) {
+            const unsigned byte = value & 255;
+            add_edge(root, lower ? ByteMask::interval(byte, 255) : ByteMask::interval(0, byte), end);
+            return;
+        }
+        const unsigned shift = (size - 1) * 8;
+        const unsigned byte = (value >> shift) & 255;
+        auto *boundary = add_branch(root, ByteMask::interval(byte, byte));
+        add_bound(boundary, end, size - 1, value, lower);
+        if (lower ? byte != 255 : byte != 0) {
+            const unsigned low = lower ? byte + 1 : 0;
+            const unsigned high = lower ? 255 : byte - 1;
+            add_middle(root, end, size, low, high);
+        }
+    }
+
+    void add_range(Node *root, Node *end, unsigned size, uint64_t low, uint64_t high) {
+        while (size > 1) {
+            const unsigned shift = (size - 1) * 8;
+            const unsigned first = (low >> shift) & 255;
+            const unsigned last = (high >> shift) & 255;
+            if (first == last) {
+                root = add_branch(root, ByteMask::interval(first, last));
+                --size;
+                continue;
+            }
+
+            const auto suffix = (uint64_t{1} << shift) - 1;
+            const bool has_lower = (low & suffix) != 0;
+            const bool has_upper = (high & suffix) != suffix;
+            if (has_lower) {
+                auto *lower = add_branch(root, ByteMask::interval(first, first));
+                add_bound(lower, end, size - 1, low, true);
+            }
+            if (has_upper) {
+                auto *upper = add_branch(root, ByteMask::interval(last, last));
+                add_bound(upper, end, size - 1, high, false);
+            }
+
+            const auto middle_first = first + has_lower;
+            const auto middle_last = last - has_upper;
+            if (middle_first <= middle_last) add_middle(root, end, size, middle_first, middle_last);
+            return;
+        }
+        add_edge(root, ByteMask::interval(low & 255, high & 255), end);
+    }
+
+    Node *compile_field(FieldType type, unsigned size, FieldValue field, Node *&end) {
+        if (type == FieldType::Range) {
+            end = make_node();
+            auto *root = make_node();
+            add_range(root, end, size, field.value, field.mask_range);
+            return root;
+        }
+
+        auto *root = make_node();
+        end = root;
+        for (unsigned i = size; i > 0; --i) {
+            const unsigned shift = 8 * (i - 1);
+            end = add_branch(end, ByteMask::matching((field.value >> shift) & 255,
+                                                     (field.mask_range >> shift) & 255));
+        }
+        return root;
+    }
+
+    Node *compile(const BuildRule &rule) {
+        const auto *extension = rule.extension;
+        const auto &config = *rule.config;
+        auto *root = make_node();
+        auto *cursor = root;
+        RuleHeader data;
+        if (extension) {
+            data = {extension->category_mask, extension->priority, extension->userdata};
+            auto *branch = make_node();
+            cursor = add_branch(branch, extension->first);
+            merge(root, branch, true);
+        } else {
+            data = read_rule_header(rule.record);
+        }
+
+        for (unsigned i = extension ? 1 : 0; i < config.count; ++i) {
+            const auto &def = config.fields[i];
+            auto *start = cursor;
+            Node *branch;
+            if (!extension) {
+                const auto field = normalize_field(def.type, def.size * 8,
+                                                   read_rule_field(rule.record, def.field_index));
+                branch = compile_field(def.type, def.size, field, cursor);
+            } else if (def.field_index <= extension->fields.size()) {
+                const auto &field = extension->fields[def.field_index - 1];
+                branch = compile_field(field.type, field.size, {field.value, field.limit}, cursor);
+            } else {
+                branch = compile_field(def.type, def.size, {0, 0}, cursor);
+            }
+            merge(start, branch, true);
+        }
+
+        auto *match = cursor->match = pool_.match();
+        for (unsigned i = 0; i < categories_; ++i) {
+            if (data.category_mask & (uint32_t{1} << i)) {
+                match->priorities[i] = data.priority;
+                match->values[i] = data.userdata;
+            }
+        }
+        return root;
+    }
+
+    std::size_t insert(Node *root, const BuildRule &rule) {
+        auto *branch = compile(rule);
+        const auto before = live_nodes_;
+        merge(root, branch, true);
+        return live_nodes_ > before ? live_nodes_ - before : 0;
+    }
+
+    Pool pool_;
+    std::size_t live_nodes_ = 0;
+    unsigned categories_;
+};
+
+template <typename LoadRule>
+RuntimeIndex build_tries(const BuildConfig &initial, std::size_t count, unsigned fields, LoadRule load,
+                         unsigned categories, std::size_t max_bytes,
+                         const IndexAllocation &allocation) {
+    static_assert(std::is_trivially_destructible_v<BuildRule>);
+    const auto record_bytes = sizeof(BuildRule) + fields * sizeof(uint32_t);
+    if (count > std::numeric_limits<std::size_t>::max() / record_bytes) throw std::bad_alloc();
+
+    for (auto growth = max_bytes ? max_growth : min_growth;; growth /= 2) {
+        auto config = initial;
+        Builder builder(categories);
+        auto *storage = builder.scratch(count * record_bytes);
+        auto *records = reinterpret_cast<BuildRule *>(storage);
+        auto *wildness = reinterpret_cast<uint32_t *>(storage + count * sizeof(BuildRule));
+        std::uninitialized_default_construct_n(wildness, count * fields);
+        BuildRule *head = nullptr;
+        std::size_t active = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            BuildRule record;
+            record.next = head;
+            record.config = &config;
+            record.wildness = wildness + active * fields;
+            if (!load(record, i)) continue;
+            head = ::new (records + active++) BuildRule(record);
+        }
+        if (!head) throw std::invalid_argument("no ACL rules for the configured categories");
+
+        for (auto *rule = head; rule; rule = rule->next) {
+            if (const auto *extension = rule->extension) {
+                rule->wildness[0] = extension->first.words == all_bytes.words ? 100 : 0;
+                for (std::size_t i = 0; i < extension->fields.size(); ++i) {
+                    rule->wildness[i + 1] = extension->fields[i].wildness;
+                }
+                rule->wildness[extension->fields.size() + 1] = 100;
+            } else {
+                for (unsigned i = 0; i < config.count; ++i) {
+                    const auto &def = config.fields[i];
+                    const auto field = read_rule_field(rule->record, def.field_index);
+                    rule->wildness[def.field_index] = field_wildness(def.type, def.size * 8, field);
+                }
+            }
+        }
+
+        try {
+            return builder.build(head, growth, max_bytes, allocation);
+        } catch (const IndexSizeLimit &) {
+            if (growth == min_growth) throw std::length_error("ACL index exceeds the requested memory limit");
+        }
+    }
+}
+
+} // namespace
+
+RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
+                         unsigned categories, std::size_t max_bytes, IndexPagePolicy pages) {
+    if (rules.empty()) return {};
+    const auto fields = rules.front()->fields.size();
+    const auto load = [&](BuildRule &record, std::size_t i) {
+        record.extension = rules[i];
+        return true;
+    };
+    return build_tries(wrapper_config(layout, *rules.front()), rules.size(), fields + 2, load, categories, max_bytes,
+                       {std::pmr::get_default_resource(), pages});
+}
+
+RuntimeIndex build_index(const AclConfig &configuration, NativeRules rules,
+                         std::pmr::memory_resource *memory, int socket_id) {
+    if (!rules.count) throw std::invalid_argument("no ACL rules for the configured categories");
+    const auto categories_mask = (uint32_t{1} << configuration.categories) - 1;
+    const auto &definitions = configuration.fields;
+    BuildConfig config;
+    config.count = definitions.size();
+    std::copy(definitions.begin(), definitions.end(), config.fields.begin());
+    const auto load = [&](BuildRule &rule, std::size_t i) {
+        rule.record = rules.data + i * rules.stride;
+        return (read_rule_header(rule.record).category_mask & categories_mask) != 0;
+    };
+    return build_tries(config, rules.count, definitions.size(), load,
+                       configuration.categories, configuration.max_index_bytes,
+                       {memory, configuration.index_pages, socket_id});
+}
+
+} // namespace cppacl::detail

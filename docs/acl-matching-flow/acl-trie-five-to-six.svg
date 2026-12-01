@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" role="img" aria-labelledby="title desc">
+  <title id="title">节点 H 从五段 QRANGE 切换到六段 DFA</title>
+  <desc id="desc">按有符号顺序排列两个节点的段。第一行最后的 0A 到 7F 在第二行分成高字节 0A 和 0B 到 7F。其余四段保持相同的后继条件。</desc>
+  <rect x="1" y="1" width="1118" height="338" rx="18" fill="#fbfdff" stroke="#d7e1ed"/>
+  <g font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#182b46">
+    <text x="32" y="44" font-size="26" font-weight="650">只改高字节 0A 的去向，节点 H 就从五段变成六段</text>
+    <text x="32" y="76" font-size="18" fill="#465f7c">输入按有符号字节顺序排列。每格表示一段，宽度与字节数无关。</text>
+    <text x="32" y="125" font-size="20" font-weight="650">原始策略 · QRANGE</text>
+    <text x="32" y="154" font-size="18">5 项 · 40 B</text>
+    <text x="32" y="245" font-size="20" font-weight="650">新增规则 · DFA</text>
+    <text x="32" y="274" font-size="18">128 项 · 1,024 B</text>
+    <g stroke="#a3b7cf">
+      <rect x="260" y="104" width="132" height="61" rx="8" fill="#fef3c7"/>
+      <rect x="402" y="104" width="118" height="61" rx="8" fill="#dbeafe"/>
+      <rect x="530" y="104" width="118" height="61" rx="8" fill="#d9f2ed"/>
+      <rect x="658" y="104" width="118" height="61" rx="8" fill="#dbeafe"/>
+      <rect x="786" y="104" width="302" height="61" rx="8" fill="#fef3c7"/>
+      <rect x="260" y="223" width="132" height="61" rx="8" fill="#fef3c7"/>
+      <rect x="402" y="223" width="118" height="61" rx="8" fill="#dbeafe"/>
+      <rect x="530" y="223" width="118" height="61" rx="8" fill="#d9f2ed"/>
+      <rect x="658" y="223" width="118" height="61" rx="8" fill="#dbeafe"/>
+      <rect x="786" y="223" width="146" height="61" rx="8" fill="#e9ddfb" stroke="#8564bc"/>
+      <rect x="942" y="223" width="146" height="61" rx="8" fill="#fef3c7"/>
+    </g>
+    <path d="M937 165 V191 H859 V215 M937 191 H1015 V215" fill="none" stroke="#627f9f" stroke-width="2"/>
+    <path d="M854 211 L859 220 L864 211 M1010 211 L1015 220 L1020 211" fill="#627f9f"/>
+    <g font-size="19" text-anchor="middle">
+      <text x="326" y="142">80–FF</text><text x="461" y="142">00</text>
+      <text x="589" y="142">01–08</text><text x="717" y="142">09</text>
+      <text x="937" y="142">0A–7F · 兜底</text>
+      <text x="326" y="261">80–FF</text><text x="461" y="261">00</text>
+      <text x="589" y="261">01–08</text><text x="717" y="261">09</text>
+      <text x="859" y="261">0A · 新规则</text><text x="1015" y="261">0B–7F · 兜底</text>
+    </g>
+  </g>
+</svg>

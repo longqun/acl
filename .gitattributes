@@ -1,0 +1,3 @@
+# Preserve the original byte representation of the upstream benchmark files.
+benchmarks/hypersplit/rules/* -text
+benchmarks/hypersplit/traces/* -text

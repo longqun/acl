@@ -1,6 +1,6 @@
 # Build directories
 build/
-hypersplit/
+/hypersplit/
 
 # Compiled binaries
 *.o

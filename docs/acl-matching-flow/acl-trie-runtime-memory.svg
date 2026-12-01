@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 529" role="img" aria-labelledby="title desc">
+<title id="title">查询内存 · 同一个 H 节点变成 5 个连续表项</title><desc id="desc">双规则索引总计 9,056 字节。图中展示偏移表、转移表、MATCH 区以及 H 对应的 5 个原始转移值。</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#627f9f"/></marker></defs>
+<rect x="1" y="1" width="1118" height="527" rx="18" fill="#fbfdff" stroke="#d7e1ed"/>
+<text x="32" y="44" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="26" font-weight="650">查询内存 · 同一个 H 节点变成 5 个连续表项</text>
+<text x="32" y="76" fill="#465f7c" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="18" font-weight="400">双规则索引共 9,056 B · 各区域的偏移均从索引内存块开头计算</text>
+<rect x="32" y="108" width="287" height="85" rx="9" fill="#edf2f8" stroke="#a3b7cf"/>
+<text x="45" y="140" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="19" font-weight="650">0–4095  输入偏移表</text>
+<text x="45" y="171" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">Trie 0 起始四项  0, 7, 3, 11</text>
+<rect x="325" y="108" width="359" height="85" rx="9" fill="#dbeafe" stroke="#a3b7cf"/>
+<text x="338" y="140" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="19" font-weight="650">4096–8655  64 位转移表</text>
+<text x="338" y="171" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">table[i] 位于 4096 + 8 × i</text>
+<rect x="690" y="108" width="279" height="85" rx="9" fill="#fef3c7" stroke="#a3b7cf"/>
+<text x="703" y="140" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="19" font-weight="650">8656–9039  MATCH 记录</text>
+<text x="703" y="171" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">3 项，每项 128 B</text>
+<rect x="975" y="108" width="113" height="85" rx="9" fill="#edf2f8" stroke="#a3b7cf"/>
+<text x="988" y="140" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="19" font-weight="650">9040–9055</text>
+<text x="988" y="171" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">预留 16 B</text>
+<path d="M 504 193 V 221" fill="none" stroke="#627f9f" stroke-width="2" marker-end="url(#arrow)"/>
+<text x="32" y="253" fill="#182b46" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="24" font-weight="650">H ＝ 0x090800FF60000222</text>
+<text x="547" y="253" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="18" font-weight="400">高 32 位上界  09 08 00 FF  ·  低 32 位类型 3、基址 546</text>
+<rect x="32" y="278" width="208" height="115" rx="9" fill="#d9f2ed" stroke="#a3b7cf"/>
+<text x="136" y="306" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="650">table[546] · 80–FF</text>
+<text x="136" y="339" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="400">7F7F7F7F20000235</text>
+<text x="136" y="372" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="18" font-weight="400">SINGLE 565</text>
+<rect x="244" y="278" width="208" height="115" rx="9" fill="#dbeafe" stroke="#a3b7cf"/>
+<text x="348" y="306" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="650">table[547] · 00</text>
+<text x="348" y="339" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="400">7F7F13FF60000227</text>
+<text x="348" y="372" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="18" font-weight="400">QRANGE 551</text>
+<rect x="456" y="278" width="208" height="115" rx="9" fill="#edf2f8" stroke="#a3b7cf"/>
+<text x="560" y="306" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="650">table[548] · 01–08</text>
+<text x="560" y="339" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="400">7F7F7F7F20000238</text>
+<text x="560" y="372" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="18" font-weight="400">SINGLE 568</text>
+<rect x="668" y="278" width="208" height="115" rx="9" fill="#edf2f8" stroke="#a3b7cf"/>
+<text x="772" y="306" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="650">table[549] · 09</text>
+<text x="772" y="339" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="400">7F7FFFCF6000022A</text>
+<text x="772" y="372" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="18" font-weight="400">QRANGE 554</text>
+<rect x="880" y="278" width="208" height="115" rx="9" fill="#d9f2ed" stroke="#a3b7cf"/>
+<text x="984" y="306" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="650">table[550] · 0A–7F</text>
+<text x="984" y="339" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="17" font-weight="400">7F7F7F7F20000235</text>
+<text x="984" y="372" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="18" font-weight="400">SINGLE 565</text>
+<text x="32" y="438" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="20" font-weight="650">查 00 14 → table[547] → table[553] → MATCH[2] → 4945</text>
+<text x="32" y="476" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="20" font-weight="650">查 00 13 → table[547] → table[552] → MATCH[1] → 8982</text>
+</svg>

@@ -5,8 +5,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// 前向声明
-struct time_date_constraint;
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 // ACL动作
 #define ACL_ACTION_DENY  0
@@ -17,15 +18,21 @@ typedef struct {
     uint64_t bits[4];  // 256位 = 4 × 64位，bits[0]=协议0-63, bits[1]=64-127, bits[2]=128-191, bits[3]=192-255
 } protocol_mask_t;
 
-// 协议常量定义（使用复合字面量初始化）
-#define ACL_PROTO_TCP   ((protocol_mask_t){{1ULL << 6, 0, 0, 0}})   // IPPROTO_TCP = 6
-#define ACL_PROTO_UDP   ((protocol_mask_t){{1ULL << 17, 0, 0, 0}})  // IPPROTO_UDP = 17
-#define ACL_PROTO_ICMP  ((protocol_mask_t){{1ULL << 1, 0, 0, 0}})   // IPPROTO_ICMP = 1
-#define ACL_PROTO_GRE   ((protocol_mask_t){{1ULL << 47, 0, 0, 0}})  // IPPROTO_GRE = 47 (新增)
-#define ACL_PROTO_ESP   ((protocol_mask_t){{1ULL << 50, 0, 0, 0}})  // IPPROTO_ESP = 50 (新增)
-#define ACL_PROTO_AH    ((protocol_mask_t){{1ULL << 51, 0, 0, 0}})  // IPPROTO_AH = 51 (新增)
-#define ACL_PROTO_ANY   ((protocol_mask_t){{~0ULL, ~0ULL, ~0ULL, ~0ULL}})  // 所有协议
-#define ACL_PROTO_NONE  ((protocol_mask_t){{0, 0, 0, 0}})  // 无协议
+// C11 compound literals and C++17 aggregate initialization.
+#ifdef __cplusplus
+#define CPPACL_PROTOCOL_MASK(...) (protocol_mask_t{{__VA_ARGS__}})
+#else
+#define CPPACL_PROTOCOL_MASK(...) ((protocol_mask_t){{__VA_ARGS__}})
+#endif
+
+#define ACL_PROTO_TCP   CPPACL_PROTOCOL_MASK(1ULL << 6, 0, 0, 0)
+#define ACL_PROTO_UDP   CPPACL_PROTOCOL_MASK(1ULL << 17, 0, 0, 0)
+#define ACL_PROTO_ICMP  CPPACL_PROTOCOL_MASK(1ULL << 1, 0, 0, 0)
+#define ACL_PROTO_GRE   CPPACL_PROTOCOL_MASK(1ULL << 47, 0, 0, 0)
+#define ACL_PROTO_ESP   CPPACL_PROTOCOL_MASK(1ULL << 50, 0, 0, 0)
+#define ACL_PROTO_AH    CPPACL_PROTOCOL_MASK(1ULL << 51, 0, 0, 0)
+#define ACL_PROTO_ANY   CPPACL_PROTOCOL_MASK(~0ULL, ~0ULL, ~0ULL, ~0ULL)
+#define ACL_PROTO_NONE  CPPACL_PROTOCOL_MASK(0, 0, 0, 0)
 
 /**
  * ACL规则定义
@@ -35,7 +42,7 @@ struct acl_rule {
     uint16_t priority;              // 优先级（数值越大优先级越高）
     uint8_t action;                 // 动作：ALLOW/DENY
 
-    // 七元组匹配范围（五元组 + 时间 + 日期）
+    // IPv4 五元组匹配范围
     struct {
         uint32_t src_ip_start;
         uint32_t src_ip_end;
@@ -46,75 +53,8 @@ struct acl_rule {
         uint16_t dst_port_start;
         uint16_t dst_port_end;
         protocol_mask_t protocol_mask;  // 256位协议掩码（支持所有256个IP协议号）
-
-        // 新增：时间日期约束（NULL=始终生效）
-        struct time_date_constraint *time_constraint;
     } match;
 };
-
-/**
- * IP前缀（CIDR）
- */
-struct ip_prefix {
-    uint32_t ip;        // 网络地址（网络字节序）
-    uint8_t len;        // 前缀长度（0-32）
-};
-
-/**
- * 前缀列表
- */
-struct prefix_list {
-    struct ip_prefix *items;
-    int count;
-    int capacity;
-};
-
-/**
- * 比较函数：按优先级降序排序
- */
-int acl_rule_compare_priority_desc(const void *a, const void *b);
-
-/**
- * 创建ACL规则
- */
-struct acl_rule* acl_rule_create(uint32_t id, uint16_t priority, uint8_t action);
-
-/**
- * 将IP范围分解为前缀列表
- *
- * 例如：192.168.1.10 - 192.168.1.200
- *   → [192.168.1.10/31, 192.168.1.12/30, ..., 192.168.1.200/32]
- *
- * @param start 起始IP（主机字节序）
- * @param end 结束IP（主机字节序）
- * @return 前缀列表
- */
-struct prefix_list* decompose_ip_range(uint32_t start, uint32_t end);
-
-/**
- * 销毁前缀列表
- */
-void prefix_list_destroy(struct prefix_list *list);
-
-/**
- * 找到当前位置可以覆盖的最大前缀长度
- */
-int find_max_prefix_length(uint32_t current, uint32_t end);
-
-/**
- * 将IP字符串转换为uint32_t（主机字节序）
- */
-uint32_t ip_str_to_uint32(const char *ip_str);
-
-/**
- * 将uint32_t（主机字节序）转换为IP字符串
- */
-void ip_uint32_to_str(uint32_t ip, char *buf, size_t buf_size);
-
-/**
- * 解析CIDR格式的IP（如 "192.168.1.0/24"）
- */
-bool parse_cidr(const char *cidr_str, uint32_t *ip, uint8_t *prefix_len);
 
 /**
  * 协议掩码操作辅助函数（内联实现以获得最佳性能）
@@ -153,5 +93,9 @@ static inline void proto_mask_copy(protocol_mask_t *dst, const protocol_mask_t *
     dst->bits[2] = src->bits[2];
     dst->bits[3] = src->bits[3];
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // RULE_H

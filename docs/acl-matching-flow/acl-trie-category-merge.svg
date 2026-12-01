@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" role="img" aria-labelledby="title desc">
+  <title id="title">同一报文的四个类别分别在两棵 Trie 中选出结果</title>
+  <desc id="desc">Trie 0 的 MATCH 598 在类别 0 和 2 选出规则 1。Trie 1 的 MATCH 599 在类别 1 和 3 选出规则 1401。类别 2 比较 40959 与 39559 后选出规则 1。四个值写入 results 的下标 4 到 7。</desc>
+  <rect x="1" y="1" width="1118" height="418" rx="18" fill="#fbfdff" stroke="#d7e1ed"/>
+  <defs>
+    <marker id="blue-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#3f68a5"/>
+    </marker>
+    <marker id="gold-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 L7 3.5 L0 7 Z" fill="#956714"/>
+    </marker>
+  </defs>
+  <g font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" fill="#182b46">
+    <text x="32" y="44" font-size="26" font-weight="650">跨 Trie 归并 · 同一报文的每个类别单独选胜者</text>
+    <text x="32" y="77" font-size="18" fill="#465f7c">第二条报文 · 每个 MATCH 格子写作「规则编号 / 优先级」，0 / 0 表示本类别未命中。</text>
+    <g text-anchor="middle" font-size="18">
+      <text x="350" y="119">类别 0</text><text x="554" y="119">类别 1</text>
+      <text x="758" y="119">类别 2</text><text x="962" y="119">类别 3</text>
+    </g>
+    <g font-size="19" font-weight="650">
+      <text x="32" y="168">Trie 0 · MATCH@598</text>
+      <text x="32" y="248">Trie 1 · MATCH@599</text>
+      <text x="32" y="348">results[4..7]</text>
+    </g>
+    <text x="32" y="378" font-size="16" fill="#465f7c">只写出获胜规则的值</text>
+    <g stroke="#a3b7cf">
+      <rect x="260" y="138" width="180" height="50" rx="8" fill="#dbeafe"/>
+      <rect x="464" y="138" width="180" height="50" rx="8" fill="#edf2f8"/>
+      <rect x="668" y="138" width="180" height="50" rx="8" fill="#dbeafe"/>
+      <rect x="872" y="138" width="180" height="50" rx="8" fill="#edf2f8"/>
+      <rect x="260" y="218" width="180" height="50" rx="8" fill="#edf2f8"/>
+      <rect x="464" y="218" width="180" height="50" rx="8" fill="#fef3c7"/>
+      <rect x="668" y="218" width="180" height="50" rx="8" fill="#edf2f8"/>
+      <rect x="872" y="218" width="180" height="50" rx="8" fill="#fef3c7"/>
+      <rect x="260" y="320" width="180" height="65" rx="8" fill="#dbeafe"/>
+      <rect x="464" y="320" width="180" height="65" rx="8" fill="#fef3c7"/>
+      <rect x="668" y="320" width="180" height="65" rx="8" fill="#dbeafe"/>
+      <rect x="872" y="320" width="180" height="65" rx="8" fill="#fef3c7"/>
+    </g>
+    <g text-anchor="middle" font-size="18">
+      <text x="350" y="170">1 / 40,959</text><text x="554" y="170">0 / 0</text>
+      <text x="758" y="170">1 / 40,959</text><text x="962" y="170">0 / 0</text>
+      <text x="350" y="250">0 / 0</text><text x="554" y="250">1401 / 39,559</text>
+      <text x="758" y="250">1401 / 39,559</text><text x="962" y="250">1401 / 39,559</text>
+    </g>
+    <g fill="none" stroke-width="2">
+      <path d="M440 163 H452 V293 H350 V315" stroke="#3f68a5" marker-end="url(#blue-arrow)"/>
+      <path d="M554 268 V315" stroke="#956714" marker-end="url(#gold-arrow)"/>
+      <path d="M848 163 H860 V293 H758 V315" stroke="#3f68a5" marker-end="url(#blue-arrow)"/>
+      <path d="M962 268 V315" stroke="#956714" marker-end="url(#gold-arrow)"/>
+    </g>
+    <g text-anchor="middle">
+      <g font-size="21" font-weight="650">
+        <text x="350" y="348">1</text><text x="554" y="348">1401</text>
+        <text x="758" y="348">1</text><text x="962" y="348">1401</text>
+      </g>
+      <g font-size="16" fill="#465f7c">
+        <text x="350" y="372">40,959 &gt; 0</text><text x="554" y="372">39,559 &gt; 0</text>
+        <text x="758" y="372">40,959 &gt; 39,559</text><text x="962" y="372">39,559 &gt; 0</text>
+      </g>
+    </g>
+  </g>
+</svg>

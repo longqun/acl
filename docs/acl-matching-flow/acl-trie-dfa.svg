@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 393" role="img" aria-labelledby="title desc">
+<title id="title">DFA 0x85E01 · 4 个逻辑分组映射到 2 块内存</title><desc id="desc">全量索引中这个节点有七段连续的有符号字节范围，实际用两个 64 项转移块。</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8 Z" fill="#627f9f"/></marker></defs>
+<rect x="1" y="1" width="1118" height="391" rx="18" fill="#fbfdff" stroke="#d7e1ed"/>
+<text x="32" y="44" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="26" font-weight="650">DFA 0x85E01 · 4 个逻辑分组映射到 2 块内存</text>
+<text x="32" y="75" fill="#465f7c" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="18" font-weight="400">目的 IP 末字节 · 每组 64 项，每项 8 B</text>
+<rect x="32" y="101" width="251" height="78" rx="9" fill="#d9f2ed" stroke="#a3b7cf"/>
+<text x="157" y="132" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="22" font-weight="650">00–3F</text>
+<text x="157" y="159" fill="#182b46" text-anchor="middle" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">位移 0</text>
+<path d="M 157 179 V 202 H 212 V 226" fill="none" stroke="#627f9f" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="299" y="101" width="251" height="78" rx="9" fill="#d9f2ed" stroke="#a3b7cf"/>
+<text x="424" y="132" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="22" font-weight="650">40–7F</text>
+<text x="424" y="159" fill="#182b46" text-anchor="middle" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">位移 64</text>
+<path d="M 424 179 V 202 H 306 V 226" fill="none" stroke="#627f9f" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="566" y="101" width="251" height="78" rx="9" fill="#d9f2ed" stroke="#a3b7cf"/>
+<text x="691" y="132" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="22" font-weight="650">80–BF</text>
+<text x="691" y="159" fill="#182b46" text-anchor="middle" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">位移 128</text>
+<path d="M 691 179 V 202 H 400 V 226" fill="none" stroke="#627f9f" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="833" y="101" width="251" height="78" rx="9" fill="#dbeafe" stroke="#a3b7cf"/>
+<text x="958" y="132" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="22" font-weight="650">C0–FF</text>
+<text x="958" y="159" fill="#182b46" text-anchor="middle" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="17" font-weight="400">位移 128</text>
+<path d="M 958 179 V 202 H 855 V 226" fill="none" stroke="#627f9f" stroke-width="2" marker-end="url(#arrow)"/>
+<rect x="90" y="230" width="508" height="63" rx="9" fill="#d9f2ed" stroke="#a3b7cf"/>
+<text x="344" y="269" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="20" font-weight="400">块 0  ·  table[0x85E01…0x85E40]</text>
+<rect x="634" y="230" width="454" height="63" rx="9" fill="#dbeafe" stroke="#a3b7cf"/>
+<text x="861" y="269" fill="#182b46" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="20" font-weight="400">块 1  ·  table[0x85E41…0x85E80]</text>
+<text x="32" y="341" fill="#182b46" text-anchor="start" font-family="system-ui, Noto Sans CJK SC, Microsoft YaHei, PingFang SC, sans-serif" font-size="18" font-weight="650">F4 → 第 3 组（从 0 起）→ 244 − 128 = 116 → table[0x85E75] → QRANGE@1E2D33</text>
+</svg>

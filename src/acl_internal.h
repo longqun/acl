@@ -1,0 +1,217 @@
+#ifndef CPPACL_ACL_INTERNAL_H
+#define CPPACL_ACL_INTERNAL_H
+
+#include "acl_context.h"
+
+#include <cassert>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+namespace cppacl::detail {
+
+constexpr unsigned alphabet_size = 256;
+constexpr unsigned max_tries = 8;
+constexpr unsigned offset_count = 2 * acl_max_fields;
+constexpr std::size_t cache_line = 64;
+constexpr std::size_t align_to(std::size_t size, std::size_t alignment) {
+    return (size + alignment - 1) & ~(alignment - 1);
+}
+constexpr std::size_t transition_table_offset = align_to(max_tries * offset_count * sizeof(uint32_t), cache_line);
+
+enum BitmapIntersection : unsigned {
+    LeftOutside = 1,
+    RightOutside = 2,
+    Overlap = 4,
+};
+
+struct ByteMask {
+    std::array<uint32_t, 8> words;
+
+    static ByteMask interval(unsigned first, unsigned last);
+    static ByteMask matching(unsigned value, unsigned mask);
+    void set(unsigned byte) { words[byte / 32] |= uint32_t{1} << (byte % 32); }
+    bool test(unsigned byte) const { return (words[byte / 32] & (uint32_t{1} << (byte % 32))) != 0; }
+    bool empty() const;
+    unsigned intersection(const ByteMask &other, ByteMask &common) const;
+    bool remove(const ByteMask &other);
+    void include(const ByteMask &other);
+};
+
+constexpr ByteMask all_bytes{{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                              UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX}};
+
+struct Field {
+    FieldType type = FieldType::Range;
+    unsigned size = 0;
+    uint64_t value = 0;
+    uint64_t limit = 0;
+    unsigned wildness = 0;
+};
+
+Field make_field(FieldType type, unsigned size, uint64_t value, uint64_t limit);
+
+struct Rule {
+    ByteMask first{};
+    std::vector<Field> fields;
+    uint32_t userdata = 0;
+    uint32_t category_mask = 1;
+    int32_t priority = 0;
+};
+
+struct RuleHeader {
+    uint32_t category_mask;
+    int32_t priority;
+    uint32_t userdata;
+};
+
+static_assert(offsetof(AclRuleFor<1>, userdata) == offsetof(RuleHeader, userdata));
+static_assert(offsetof(AclRuleFor<1>, category_mask) == offsetof(RuleHeader, category_mask));
+static_assert(offsetof(AclRuleFor<1>, priority) == offsetof(RuleHeader, priority));
+
+constexpr std::size_t rule_fields_offset = offsetof(AclRuleFor<1>, fields);
+
+inline RuleHeader read_rule_header(const std::byte *rule) {
+    RuleHeader header;
+    std::memcpy(&header, rule, sizeof(header));
+    return header;
+}
+
+inline FieldValue read_rule_field(const std::byte *rule, unsigned index) {
+    FieldValue field;
+    std::memcpy(&field, rule + rule_fields_offset + index * sizeof(field), sizeof(field));
+    return field;
+}
+
+struct NativeRules {
+    const std::byte *data;
+    std::size_t stride;
+    std::size_t count;
+};
+
+struct InputGroup {
+    uint32_t offset = 0;
+    unsigned size = 4;
+    unsigned field_count = 0;
+    std::array<uint8_t, 4> fields{};
+};
+
+struct Layout {
+    uint32_t first_offset = 0;
+    std::vector<InputGroup> groups;
+};
+
+struct MatchResult {
+    std::array<uint32_t, acl_max_categories> values;
+    std::array<int32_t, acl_max_categories> priorities;
+};
+
+static_assert(sizeof(MatchResult) == 128);
+
+using Transition = uint64_t;
+constexpr unsigned type_shift = 29;
+constexpr uint32_t address_mask = (uint32_t{1} << type_shift) - 1;
+enum NodeType : uint32_t { Dfa = 0, Single = 1, QRange = 3, Match = 4 };
+constexpr Transition unresolved = UINT64_MAX;
+constexpr uint32_t signed_bounds_end = 0x7f7f7f7fu;
+
+constexpr Transition transition(NodeType type, uint32_t address, uint32_t aux = 0) {
+    return (Transition{aux} << 32) | (uint32_t{type} << type_shift) | address;
+}
+constexpr Transition no_match = transition(Match, 0);
+constexpr Transition idle = transition(Single, alphabet_size);
+constexpr Transition match_bit = transition(Match, 0);
+constexpr unsigned node_type(Transition value) { return uint32_t(value) >> type_shift; }
+constexpr bool is_match(Transition value) { return (value & match_bit) != 0; }
+
+struct Node;
+struct Edge {
+    ByteMask bytes;
+    Node *child;
+};
+
+struct Node {
+    ByteMask bytes;
+    Edge *edges;
+    unsigned edge_count;
+    unsigned capacity;
+    unsigned min_add;
+    unsigned references;
+    MatchResult *match;
+    Node *next_free;
+
+    // Runtime indices are assigned after all Trie roots are known.
+    Transition encoded;
+    NodeType type;
+    unsigned entries;
+    std::array<uint8_t, 4> dfa_slots;
+};
+
+struct BuildTrie {
+    Node *root = nullptr;
+    std::array<uint32_t, offset_count> offsets{};
+    unsigned offset_size = 0;
+};
+
+struct IndexMemory {
+    std::pmr::memory_resource *resource = nullptr;
+    std::size_t bytes = 0;
+
+    void operator()(std::byte *memory) const;
+};
+
+using IndexBlock = std::unique_ptr<std::byte, IndexMemory>;
+
+struct IndexAllocation {
+    std::pmr::memory_resource *resource;
+    IndexPagePolicy pages;
+    int socket_id = acl_socket_any;
+};
+
+struct RuntimeIndex;
+using VectorClassifier = std::size_t (*)(const RuntimeIndex &, const MatchResult *, const uint8_t *const *,
+                                         uint32_t *, std::size_t, unsigned);
+VectorClassifier select_vector_classifier(AclAlgorithm algorithm) noexcept;
+
+struct RuntimeIndex {
+    struct Trie {
+        const uint32_t *offsets = nullptr;
+        uint32_t root = 0;
+    };
+    IndexBlock memory;
+    std::array<Trie, max_tries> tries{};
+    const Transition *transitions = nullptr;
+    uint32_t match_index = 0;
+    unsigned trie_count = 0;
+    std::size_t bytes = 0;
+
+    void classify(const uint8_t *const *keys, uint32_t *results,
+                  std::size_t count, unsigned categories, VectorClassifier vector_classifier) const;
+    double cost(const std::vector<const uint8_t *> &keys) const;
+};
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+void classify_avx512_refill(const RuntimeIndex &index, const MatchResult *matches,
+                            const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                            unsigned categories, bool wide);
+void classify_avx2_refill(const RuntimeIndex &index, const MatchResult *matches,
+                          const uint8_t *const *keys, uint32_t *results, std::size_t count, unsigned categories);
+void classify_sse_refill(const RuntimeIndex &index, const MatchResult *matches,
+                         const uint8_t *const *keys, uint32_t *results, std::size_t count, unsigned categories);
+#endif
+
+std::unique_ptr<std::pmr::memory_resource> socket_memory(int socket_id);
+IndexBlock allocate_index_memory(std::size_t bytes, const IndexAllocation &allocation);
+
+struct IndexSizeLimit {};
+RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes,
+                            const IndexAllocation &allocation);
+RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
+                         unsigned categories, std::size_t max_bytes, IndexPagePolicy pages);
+
+RuntimeIndex build_index(const AclConfig &config, NativeRules rules,
+                         std::pmr::memory_resource *memory, int socket_id);
+
+} // namespace cppacl::detail
+
+#endif
