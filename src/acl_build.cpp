@@ -113,7 +113,10 @@ namespace {
 
 constexpr unsigned min_growth = 0x800;
 constexpr unsigned max_growth = 0x4000;
-constexpr unsigned edge_block = 32;
+constexpr unsigned edge_block_shift = 5;
+constexpr unsigned edge_block = 1u << edge_block_shift;
+constexpr unsigned max_edge_capacity = 2 * alphabet_size;
+constexpr unsigned edge_size_classes = edge_block_shift + max_edge_capacity / edge_block;
 
 class Pool {
     struct alignas(8) Block {
@@ -231,7 +234,8 @@ private:
 
     Block *block_ = nullptr;
     Node *free_nodes_ = nullptr;
-    std::array<Bin, 16> bins_{};
+    // Match results use one size class in addition to the edge arrays.
+    std::array<Bin, edge_size_classes + 1> bins_{};
 };
 
 struct BuildConfig {
@@ -435,8 +439,10 @@ private:
 
     void reserve(Node *node, unsigned count) {
         if (count <= node->capacity) return;
-        const unsigned capacity = align_to(count, edge_block);
-        assert(capacity <= 2 * alphabet_size);
+        unsigned capacity = 1;
+        while (capacity < count && capacity < edge_block) capacity *= 2;
+        if (capacity < count) capacity = align_to(count, edge_block);
+        assert(capacity <= max_edge_capacity);
         auto *edges = pool_.edges(capacity);
         if (node->capacity) {
             std::memcpy(edges, node->edges, node->edge_count * sizeof(*edges));
