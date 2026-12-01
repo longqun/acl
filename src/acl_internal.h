@@ -15,6 +15,7 @@ constexpr unsigned alphabet_size = 256;
 constexpr unsigned max_tries = 8;
 constexpr unsigned offset_count = 2 * acl_max_fields;
 constexpr std::size_t cache_line = 64;
+constexpr std::size_t build_pool_alignment = 8;
 constexpr std::size_t align_to(std::size_t size, std::size_t alignment) {
     return (size + alignment - 1) & ~(alignment - 1);
 }
@@ -195,7 +196,7 @@ struct Node {
     uint16_t entries;
     NodeType type;
     MatchResult *match;
-    // Only live nodes have an encoding. Recycled nodes store the free-list link.
+    // Recycled nodes store a free-list link. Compaction reuses it to forward nodes.
     union {
         Transition encoded;
         Node *next_free;
@@ -261,7 +262,19 @@ std::unique_ptr<std::pmr::memory_resource> socket_memory(int socket_id);
 IndexBlock allocate_index_memory(std::size_t bytes, const IndexAllocation &allocation);
 
 struct IndexSizeLimit {};
-RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes,
+struct IndexPlan {
+    std::size_t dfa = alphabet_size + 1;
+    std::size_t qrange = 0;
+    std::size_t single = 0;
+    std::size_t match = 1;
+    std::size_t entries = 0;
+    std::size_t match_index = 0;
+    std::size_t bytes = 0;
+    uint64_t compact_bytes = 0;
+};
+
+IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes);
+RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexPlan &plan,
                             const IndexAllocation &allocation);
 RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
                          unsigned categories, std::size_t max_bytes, IndexPagePolicy pages);

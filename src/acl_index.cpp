@@ -64,13 +64,6 @@ uint32_t write_ranges(const DenseTransitions &dense, Transition *out, [[maybe_un
     return bounds;
 }
 
-struct Counts {
-    std::size_t dfa = alphabet_size + 1;
-    std::size_t qrange = 0;
-    std::size_t single = 0;
-    std::size_t match = 1;
-};
-
 unsigned count_runs(const ByteMask &mask, bool selected) {
     unsigned runs = 0;
     uint32_t previous = 0;
@@ -104,12 +97,14 @@ unsigned count_fanout(const Node &node) {
     return runs;
 }
 
-void count_nodes(Node &node, Counts &counts, bool root = false) {
+void count_nodes(Node &node, IndexPlan &plan, bool root = false) {
     if (node.entries) return;
+    plan.compact_bytes += align_to(sizeof(Node), build_pool_alignment);
     if (node.match) {
         node.type = Match;
         node.entries = 1;
-        ++counts.match;
+        ++plan.match;
+        plan.compact_bytes += align_to(sizeof(MatchResult), build_pool_alignment);
         return;
     }
 
@@ -117,17 +112,17 @@ void count_nodes(Node &node, Counts &counts, bool root = false) {
         node.type = Dfa;
         node.entries = alphabet_size;
         node.dfa_slots = {0, 1, 2, 3};
-        counts.dfa += node.entries;
+        plan.dfa += node.entries;
     } else {
         const auto ranges = count_fanout(node);
         if (ranges == 1) {
             node.type = Single;
             node.entries = 1;
-            ++counts.single;
+            ++plan.single;
         } else if (ranges <= qrange_limit) {
             node.type = QRange;
             node.entries = ranges;
-            counts.qrange += ranges;
+            plan.qrange += ranges;
         } else {
             node.type = Dfa;
             const auto dense = expand_edges(node, false);
@@ -143,17 +138,22 @@ void count_nodes(Node &node, Counts &counts, bool root = false) {
                 node.dfa_slots[group] = previous == group ? unique++ : node.dfa_slots[previous];
             }
             node.entries = unique * dfa_group;
-            counts.dfa += node.entries;
+            plan.dfa += node.entries;
         }
     }
 
-    for (unsigned i = 0; i < node.edge_count; ++i) count_nodes(*node.edges[i].child, counts);
+    plan.compact_bytes += align_to(sizeof(Edge) * node.edge_count, build_pool_alignment);
+    for (unsigned i = 0; i < node.edge_count; ++i) {
+        const auto &edge = node.edges[i];
+        plan.compact_bytes += !edge.mask.is_interval() * align_to(sizeof(DenseEdgeMask), build_pool_alignment);
+        count_nodes(*edge.child, plan);
+    }
 }
 
 class Writer {
 public:
-    Writer(const Counts &counts, Transition *table, MatchResult *matches)
-        : qrange_(counts.dfa), single_(counts.dfa + counts.qrange), table_(table), matches_(matches) {}
+    Writer(const IndexPlan &plan, Transition *table, MatchResult *matches)
+        : qrange_(plan.dfa), single_(plan.dfa + plan.qrange), table_(table), matches_(matches) {}
 
     Transition emit(Node &node) {
         if (node.encoded != unresolved) return node.encoded;
@@ -211,36 +211,41 @@ private:
 
 } // namespace
 
-RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes,
-                            const IndexAllocation &allocation) {
-    Counts counts;
-    for (unsigned i = 0; i < count; ++i) count_nodes(*tries[i].root, counts, true);
+IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes) {
+    IndexPlan plan;
+    for (unsigned i = 0; i < count; ++i) count_nodes(*tries[i].root, plan, true);
 
-    const auto entries = counts.dfa + counts.qrange + counts.single + 1;
-    if (entries > address_mask + 1 || counts.match > address_mask + 1) {
+    plan.entries = plan.dfa + plan.qrange + plan.single + 1;
+    if (plan.entries > address_mask + 1 || plan.match > address_mask + 1) {
         throw std::length_error("ACL transition or match table too large");
     }
-    const auto match_index = align_to(entries, match_alignment / sizeof(Transition));
-    const uint64_t match_offset = transition_table_offset + uint64_t{match_index} * sizeof(Transition);
-    const uint64_t bytes = match_offset + uint64_t{counts.match} * sizeof(MatchResult) + match_alignment;
+    plan.match_index = align_to(plan.entries, match_alignment / sizeof(Transition));
+    const uint64_t match_offset = transition_table_offset + uint64_t{plan.match_index} * sizeof(Transition);
+    const uint64_t bytes = match_offset + uint64_t{plan.match} * sizeof(MatchResult) + match_alignment;
     if (bytes > std::numeric_limits<std::size_t>::max()) throw std::length_error("ACL index too large");
     if (max_bytes && bytes > max_bytes) throw IndexSizeLimit{};
+    plan.bytes = bytes;
+    return plan;
+}
 
+RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexPlan &plan,
+                            const IndexAllocation &allocation) {
     RuntimeIndex index;
-    index.bytes = bytes;
+    index.bytes = plan.bytes;
     index.trie_count = count;
     index.memory = allocate_index_memory(index.bytes, allocation);
     std::memset(index.memory.get(), 0, index.bytes);
     auto *offsets = reinterpret_cast<uint32_t *>(index.memory.get());
     auto *table = reinterpret_cast<Transition *>(index.memory.get() + transition_table_offset);
+    const auto match_offset = transition_table_offset + plan.match_index * sizeof(Transition);
     auto *matches = reinterpret_cast<MatchResult *>(index.memory.get() + match_offset);
     std::uninitialized_default_construct_n(offsets, max_tries * offset_count);
-    std::uninitialized_default_construct_n(table, entries);
+    std::uninitialized_default_construct_n(table, plan.entries);
     std::fill_n(table, alphabet_size, no_match);
-    std::uninitialized_default_construct_n(matches, counts.match);
+    std::uninitialized_default_construct_n(matches, plan.match);
     table[alphabet_size] = idle;
 
-    Writer writer(counts, table, matches);
+    Writer writer(plan, table, matches);
     for (std::size_t i = 0; i < count; ++i) {
         index.tries[i].root = static_cast<uint32_t>(writer.emit(*tries[i].root)) & address_mask;
     }
@@ -251,7 +256,7 @@ RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, std::size_t 
         index.tries[i].offsets = input;
     }
     index.transitions = table;
-    index.match_index = match_index;
+    index.match_index = plan.match_index;
     return index;
 }
 

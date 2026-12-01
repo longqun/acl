@@ -10,6 +10,10 @@
 #include <stdexcept>
 #include <type_traits>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 namespace cppacl::detail {
 
 ByteMask ByteMask::interval(unsigned first, unsigned last) {
@@ -149,43 +153,76 @@ constexpr unsigned max_growth = 0x4000;
 constexpr unsigned edge_block = 32;
 constexpr unsigned max_edge_capacity = 2 * alphabet_size;
 constexpr unsigned edge_size_classes = edge_block + max_edge_capacity / edge_block - 1;
+constexpr std::size_t pool_block_bytes = 0x800000;
 static_assert(max_edge_capacity <= std::numeric_limits<decltype(Node::capacity)>::max());
 
 class Pool {
-    struct alignas(8) Block {
+    struct alignas(build_pool_alignment) Block {
         Block *next;
         std::byte *cursor;
         std::size_t remaining;
+        std::size_t allocation_bytes;
     };
     struct Free { Free *next; };
-
-    static constexpr std::size_t block_bytes = 0x800000;
-    static constexpr std::size_t alignment = 8;
 
 public:
     Pool() = default;
     Pool(const Pool &) = delete;
     Pool &operator=(const Pool &) = delete;
 
-    ~Pool() {
+    ~Pool() { clear(); }
+
+    void clear() {
         while (block_) {
             auto *next = block_->next;
+#if defined(__linux__)
+            ::munmap(block_, block_->allocation_bytes);
+#else
             std::free(block_);
+#endif
             block_ = next;
         }
+        free_nodes_ = nullptr;
+        free_matches_ = nullptr;
+        free_masks_ = nullptr;
+        free_edges_.fill(nullptr);
+    }
+
+    std::size_t used_bytes() const {
+        std::size_t used = 0;
+        for (auto *block = block_; block; block = block->next) {
+            used += block->allocation_bytes - sizeof(Block) - block->remaining;
+        }
+        return used;
+    }
+
+    bool add_block(std::size_t payload_bytes) {
+        if (payload_bytes > std::numeric_limits<std::size_t>::max() - sizeof(Block)) return false;
+        const auto bytes = sizeof(Block) + payload_bytes;
+#if defined(__linux__)
+        // Returning a whole mapping releases its resident pages before index allocation.
+        auto *memory = static_cast<std::byte *>(::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (memory == MAP_FAILED) return false;
+#if defined(MADV_HUGEPAGE)
+        // Small builds can use only a fraction of the first slab.
+        if (block_ || payload_bytes > pool_block_bytes) ::madvise(memory, bytes, MADV_HUGEPAGE);
+#endif
+#else
+        auto *memory = static_cast<std::byte *>(std::calloc(1, bytes));
+        if (!memory) return false;
+#endif
+        block_ = ::new (memory) Block{block_, memory + sizeof(Block), payload_bytes, bytes};
+        return true;
     }
 
     std::byte *scratch(std::size_t bytes) {
-        static_assert(sizeof(Block) % alignment == 0);
-        if (bytes > std::numeric_limits<std::size_t>::max() - sizeof(Block) - alignment) {
+        if (bytes > std::numeric_limits<std::size_t>::max() - build_pool_alignment) {
             throw std::bad_alloc();
         }
-        bytes = align_to(bytes, alignment);
+        bytes = align_to(bytes, build_pool_alignment);
         if (!block_ || bytes > block_->remaining) {
-            const auto size = std::max(bytes, block_bytes);
-            auto *memory = static_cast<std::byte *>(std::calloc(1, sizeof(Block) + size));
-            if (!memory) throw std::bad_alloc();
-            block_ = ::new (memory) Block{block_, memory + sizeof(Block), size};
+            if (!add_block(std::max(bytes, pool_block_bytes))) throw std::bad_alloc();
         }
         auto *result = block_->cursor;
         block_->cursor += bytes;
@@ -233,9 +270,9 @@ private:
 
     template <typename T>
     static T *construct(void *memory, unsigned count) {
-        static_assert(alignof(T) <= alignment && std::is_trivial_v<T>);
+        static_assert(alignof(T) <= build_pool_alignment && std::is_trivial_v<T>);
         auto *out = static_cast<T *>(memory);
-        // Start the object lifetimes in storage already zeroed by calloc or memset.
+        // Start the object lifetimes in zeroed storage.
         std::uninitialized_default_construct_n(out, count);
         return out;
     }
@@ -257,6 +294,40 @@ private:
     Free *free_masks_ = nullptr;
     std::array<Free *, edge_size_classes> free_edges_{};
 };
+
+#if defined(__linux__)
+Node *copy_for_index(Node &node, Pool &compact) {
+    // Index planning marks every reachable node. Reuse the mark and the
+    // free-list link to forward shared nodes without a separate pointer map.
+    if (!node.entries) return node.next_free;
+    auto *copy = compact.node();
+    *copy = node;
+    node.entries = 0;
+    node.next_free = copy;
+
+    copy->edges = nullptr;
+    copy->capacity = node.edge_count;
+    if (node.match) {
+        copy->match = compact.match();
+        *copy->match = *node.match;
+        copy->capacity = 0;
+        copy->edge_count = 0;
+    } else if (node.edge_count) {
+        copy->edges = reinterpret_cast<Edge *>(compact.scratch(sizeof(Edge) * node.edge_count));
+        std::uninitialized_copy_n(node.edges, node.edge_count, copy->edges);
+        for (unsigned i = 0; i < node.edge_count; ++i) {
+            auto &edge = copy->edges[i];
+            if (const auto *mask = edge.mask.dense()) {
+                auto *next = compact.mask();
+                *next = *mask;
+                edge.mask = EdgeMask::from_dense(next);
+            }
+            edge.child = copy_for_index(*edge.child, compact);
+        }
+    }
+    return copy;
+}
+#endif
 
 struct BuildConfig {
     std::array<FieldDef, acl_max_fields> fields{};
@@ -400,7 +471,24 @@ public:
             tries[count++] = candidate.trie;
             rules = remaining;
         }
-        return generate_index(tries.data(), count, max_bytes, allocation);
+        const auto plan = plan_index(tries.data(), count, max_bytes);
+#if defined(__linux__)
+        // The compact copy overlaps first with the build pool, then with
+        // the index. Require an estimated saving of one slab in either phase.
+        const auto ceiling = std::min(pool_.used_bytes(), plan.bytes);
+        if (ceiling >= pool_block_bytes && plan.compact_bytes <= ceiling - pool_block_bytes) {
+            Pool compact;
+            if (compact.add_block(static_cast<std::size_t>(plan.compact_bytes))) {
+                for (unsigned i = 0; i < count; ++i) {
+                    tries[i].root = copy_for_index(*tries[i].root, compact);
+                }
+                assert(compact.used_bytes() == plan.compact_bytes);
+                pool_.clear();
+                return generate_index(tries.data(), count, plan, allocation);
+            }
+        }
+#endif
+        return generate_index(tries.data(), count, plan, allocation);
     }
 
 private:
