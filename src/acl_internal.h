@@ -277,7 +277,8 @@ IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_byt
 RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexPlan &plan,
                             const IndexAllocation &allocation);
 RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
-                         unsigned categories, std::size_t max_bytes, IndexPagePolicy pages);
+                         unsigned categories, std::size_t max_index_bytes, IndexPagePolicy pages,
+                         std::size_t max_build_bytes);
 
 RuntimeIndex build_index(const AclConfig &config, NativeRules rules,
                          std::pmr::memory_resource *memory, int socket_id);

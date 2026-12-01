@@ -186,7 +186,7 @@ class BuildRss(gdb.Command):
 
     def invoke(self, arg, from_tty):
         stop_at("cppacl::TrieMatcher::build(acl_rule const*, unsigned long, "
-                "std::array<cppacl::TupleField, 4ul> const&, unsigned long, cppacl::IndexPagePolicy)", "run")
+                "std::array<cppacl::TupleField, 4ul> const&, unsigned long, cppacl::IndexPagePolicy, unsigned long)", "run")
         proc = "/proc/{}".format(gdb.selected_inferior().pid)
         before = rss_kib(proc + "/status")["VmRSS"]
         with open(proc + "/clear_refs", "w") as refs:

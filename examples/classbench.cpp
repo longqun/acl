@@ -386,6 +386,7 @@ int main(int argc, char **argv) {
         bool dpdk_ipv4 = false;
         std::optional<cppacl::FieldOrder> order;
         std::size_t max_index_bytes = 0;
+        std::size_t max_build_bytes = 0;
         auto index_pages = cppacl::IndexPagePolicy::Default;
         std::optional<unsigned> burst_size;
         auto algorithm = cppacl::AclAlgorithm::Automatic;
@@ -394,7 +395,8 @@ int main(int argc, char **argv) {
         for (; first < argc; ++first) {
             const std::string_view argument(argv[first]);
             constexpr std::string_view order_option = "--order=";
-            constexpr std::string_view budget_option = "--max-index-bytes=";
+            constexpr std::string_view index_budget_option = "--max-index-bytes=";
+            constexpr std::string_view build_budget_option = "--max-build-bytes=";
             constexpr std::string_view algorithm_option = "--native-algorithm=";
             constexpr std::string_view cpus_option = "--cpus=";
             constexpr std::string_view burst_option = "--burst=";
@@ -404,8 +406,11 @@ int main(int argc, char **argv) {
                 index_pages = cppacl::IndexPagePolicy::PreferHugePages;
             } else if (argument.substr(0, order_option.size()) == order_option) {
                 order = parse_order(argument.substr(order_option.size()));
-            } else if (argument.substr(0, budget_option.size()) == budget_option) {
-                max_index_bytes = number<std::size_t>(argument.substr(budget_option.size()),
+            } else if (argument.substr(0, index_budget_option.size()) == index_budget_option) {
+                max_index_bytes = number<std::size_t>(argument.substr(index_budget_option.size()),
+                                                      std::numeric_limits<std::size_t>::max());
+            } else if (argument.substr(0, build_budget_option.size()) == build_budget_option) {
+                max_build_bytes = number<std::size_t>(argument.substr(build_budget_option.size()),
                                                       std::numeric_limits<std::size_t>::max());
             } else if (argument.substr(0, algorithm_option.size()) == algorithm_option) {
                 const auto name = argument.substr(algorithm_option.size());
@@ -430,6 +435,7 @@ int main(int argc, char **argv) {
         }
         if (argc != first + 2 && argc != first + 3) {
             std::cerr << "Usage: benchmark_classbench [--dpdk-ipv4] [--order=FIELDS] [--max-index-bytes=BYTES]"
+                         " [--max-build-bytes=BYTES]"
                          " [--index-huge-pages] [--native-algorithm=ALGORITHM] [--cpus=LIST] [--burst=N] RULES TRACE [REPEATS]\n";
             return 2;
         }
@@ -458,9 +464,10 @@ int main(int argc, char **argv) {
                   << " repeats=" << repeats << '\n';
 
         cppacl::TrieMatcher trie;
-        const auto field_order = order ? *order : cppacl::choose_field_order(rules.data(), rules.size(), max_index_bytes);
+        const auto field_order = order ? *order : cppacl::choose_field_order(rules.data(), rules.size(),
+                                                                            max_index_bytes, max_build_bytes);
         const auto start = Clock::now();
-        trie.build(rules.data(), rules.size(), field_order, max_index_bytes, index_pages);
+        trie.build(rules.data(), rules.size(), field_order, max_index_bytes, index_pages, max_build_bytes);
         const double build_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         const auto classify_batch = [&](std::size_t first, const acl_rule **results, std::size_t count) {
             trie.classify(trace.queries.data() + first, results, count);
@@ -479,6 +486,7 @@ int main(int argc, char **argv) {
         }
         auto config = native_config(trie.field_order());
         config.max_index_bytes = max_index_bytes;
+        config.max_build_bytes = max_build_bytes;
         config.index_pages = index_pages;
         cppacl::AclContext native(native_rules.size(), 5);
         const auto native_start = Clock::now();

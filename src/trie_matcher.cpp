@@ -186,11 +186,12 @@ struct Input {
     }
 
     detail::RuntimeIndex build(const FieldOrder &order, const std::vector<uint32_t> &indices,
-                               std::size_t max_bytes = 0, IndexPagePolicy pages = IndexPagePolicy::Default) const {
+                               std::size_t max_index_bytes, std::size_t max_build_bytes,
+                               IndexPagePolicy pages = IndexPagePolicy::Default) const {
         std::vector<const detail::Rule *> selected;
         selected.reserve(indices.size());
         for (auto i : indices) selected.push_back(&rules[i]);
-        return detail::build_index(make_layout(order), selected, 1, max_bytes, pages);
+        return detail::build_index(make_layout(order), selected, 1, max_index_bytes, pages, max_build_bytes);
     }
 };
 
@@ -202,6 +203,11 @@ void validate_rules(const acl_rule *rules, std::size_t count) {
 } // namespace
 
 FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::size_t max_index_bytes) {
+    return choose_field_order(rules, count, max_index_bytes, 0);
+}
+
+FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::size_t max_index_bytes,
+                             std::size_t max_build_bytes) {
     validate_rules(rules, count);
     const Input input(rules, count);
     constexpr unsigned sample_limit = 256;
@@ -229,7 +235,7 @@ FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::siz
     };
     if (end - groups.begin() <= 1) {
         const auto order = expand();
-        if (max_index_bytes) input.build(order, input.active, max_index_bytes);
+        if (max_index_bytes || max_build_bytes) input.build(order, input.active, max_index_bytes, max_build_bytes);
         return order;
     }
     auto sample = input.active;
@@ -265,12 +271,13 @@ FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::siz
     do {
         const auto trial = expand();
         try {
-            const auto index = input.build(trial, sample, full_sample ? max_index_bytes : 0);
+            const auto index = input.build(trial, sample, full_sample ? max_index_bytes : 0, max_build_bytes);
             const auto cost = index.cost(pointers);
             if (full_sample) consider(trial, cost);
             else candidates.push_back({trial, cost});
         } catch (const std::length_error &) {
-            // A different field order may fit the index limits.
+            // A sample can exceed the build budget even when its full rule set fits.
+            if (!full_sample && max_build_bytes) candidates.push_back({trial, std::numeric_limits<double>::infinity()});
         }
     } while (std::next_permutation(groups.begin(), end));
 
@@ -285,16 +292,16 @@ FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::siz
             if (leading[lead]) continue;
         }
         try {
-            const auto index = input.build(candidate.order, input.active, max_index_bytes);
+            const auto index = input.build(candidate.order, input.active, max_index_bytes, max_build_bytes);
             const auto cost = index.cost(pointers);
             consider(candidate.order, cost);
             leading[lead] = true;
             ++evaluated;
         } catch (const std::length_error &) {
-            // A different field order may fit the index limits.
+            // Try a different field order under the same limits.
         }
     }
-    if (!std::isfinite(best_cost)) throw std::length_error("no feasible ACL field order within index limits");
+    if (!std::isfinite(best_cost)) throw std::length_error("no feasible ACL field order within memory limits");
     return order;
 }
 
@@ -316,13 +323,18 @@ void TrieMatcher::build(const acl_rule *rules, std::size_t count, const FieldOrd
 
 void TrieMatcher::build(const acl_rule *rules, std::size_t count, const FieldOrder &order,
                         std::size_t max_index_bytes, IndexPagePolicy pages) {
+    build(rules, count, order, max_index_bytes, pages, 0);
+}
+
+void TrieMatcher::build(const acl_rule *rules, std::size_t count, const FieldOrder &order,
+                        std::size_t max_index_bytes, IndexPagePolicy pages, std::size_t max_build_bytes) {
     validate_rules(rules, count);
     auto next = std::make_unique<Snapshot>();
     if (count) next->rules.assign(rules, rules + count);
 
     const Input input(next->rules.data(), next->rules.size());
     next->order = order;
-    next->index = input.build(order, input.active, max_index_bytes, pages);
+    next->index = input.build(order, input.active, max_index_bytes, max_build_bytes, pages);
     next->reverse_ports = reversed_ports(next->order);
     snapshot_ = std::move(next);
 }

@@ -58,6 +58,8 @@ struct AclConfig {
     unsigned categories = 1;
     std::size_t max_index_bytes = 0;
     IndexPagePolicy index_pages = IndexPagePolicy::Default;
+    // Per-attempt build pool budget. Zero leaves the pool unlimited.
+    std::size_t max_build_bytes = 0;
 };
 
 class AclContext {

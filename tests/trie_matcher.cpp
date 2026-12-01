@@ -287,6 +287,51 @@ void index_memory_limit() {
     }
 }
 
+void build_pool_memory_limit() {
+    constexpr std::size_t budget = 1024;
+    constexpr std::size_t too_small = 128;
+    const auto rule = any_rule(17, 20);
+    const auto other = any_rule(91, 20);
+    const query_params query{};
+    cppacl::TrieMatcher trie;
+    const auto pages = cppacl::IndexPagePolicy::Default;
+    const auto order = cppacl::choose_field_order(&rule, 1, 0, budget);
+    trie.build(&rule, 1, order, 0, pages, budget);
+    const auto bytes = trie.index_bytes();
+    require(bytes > budget, "the build pool budget must exclude the runtime index");
+    try {
+        trie.build(&other, 1, order, bytes, pages, too_small);
+        throw std::runtime_error("IPv4 build accepted an insufficient build pool budget");
+    } catch (const std::length_error &) {
+        require(trie.match(query) && trie.match(query)->id == rule.id,
+                "build pool exhaustion must preserve the previous IPv4 snapshot");
+    }
+    try {
+        cppacl::choose_field_order(&rule, 1, 0, too_small);
+        throw std::runtime_error("field order selection accepted an insufficient build pool budget");
+    } catch (const std::length_error &) {
+    }
+
+    using cppacl::FieldType;
+    cppacl::AclConfig config{{{FieldType::Bitmask, 1, 0, 0, 0}}};
+    const cppacl::AclRuleFor<1> native_rule{17, 1, 20, {{{0, 0}}}};
+    cppacl::AclContext native(1, 1);
+    native.add_rules(&native_rule, 1);
+    config.max_build_bytes = too_small;
+    try {
+        native.build(config);
+        throw std::runtime_error("native build accepted an insufficient build pool budget");
+    } catch (const std::length_error &) {
+    }
+    config.max_build_bytes = budget;
+    native.build(config);
+    const uint8_t key[]{6};
+    const uint8_t *keys[]{key};
+    uint32_t result = 0;
+    native.classify(keys, &result, 1);
+    require(result == native_rule.userdata, "native build must be reusable after build pool exhaustion");
+}
+
 void field_order_semantics() {
     using Field = cppacl::TupleField;
     auto exact = any_rule(42, 200);
@@ -675,6 +720,7 @@ int main() {
         overlapping_protocol_edges();
         batch_across_tries();
         index_memory_limit();
+        build_pool_memory_limit();
         field_order_semantics();
         native_schedule_ranges();
         native_scalar_categories();

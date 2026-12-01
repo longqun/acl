@@ -16,6 +16,8 @@ using FieldOrder = std::array<TupleField, 4>;
 
 // Evaluate a policy before configuring a matcher. The ports share a wire-order group.
 FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::size_t max_index_bytes = 0);
+FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::size_t max_index_bytes,
+                             std::size_t max_build_bytes);
 
 class TrieMatcher {
 public:
@@ -31,6 +33,9 @@ public:
                std::size_t max_index_bytes = 0);
     void build(const acl_rule *rules, std::size_t count, const FieldOrder &order,
                std::size_t max_index_bytes, IndexPagePolicy pages);
+    // Limit the build pool per attempt. Zero leaves the pool unlimited.
+    void build(const acl_rule *rules, std::size_t count, const FieldOrder &order,
+               std::size_t max_index_bytes, IndexPagePolicy pages, std::size_t max_build_bytes);
     FieldOrder field_order() const;
 
     // Results are valid until the next successful build or destruction.

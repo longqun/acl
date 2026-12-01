@@ -34,10 +34,11 @@ CTest 覆盖接口回归、冒烟数据、DPDK 原始 IPv4 样例、13 组完整
 
 DPDK v25.11 原始样例由 `ctest --test-dir build -R '^dpdk_acl_ipv4_fixture$' --output-on-failure` 单独执行，逐包校验 5 条报文。[样例格式与直接运行命令](benchmarks/dpdk/SOURCE.md)
 
-`--max-index-bytes` 将同一索引预算传给选序器和两个构建入口。下面用 16 MiB 复现防火墙规则的预算测试。命令中的 CPU 编号可按进程允许的 CPU 调整。
+`--max-index-bytes` 将同一索引预算传给选序器和两个构建入口。`--max-build-bytes` 为每次构建尝试设置独立的构建池预算，默认 0 表示不限。下面使用 16 MiB 索引预算和 64 MiB 构建池预算。命令中的 CPU 编号可按进程允许的 CPU 调整。
 
 ```sh
 taskset -c 0 ./build/benchmark_classbench --max-index-bytes=16777216 \
+    --max-build-bytes=67108864 \
     benchmarks/hypersplit/rules/fw1_10K benchmarks/hypersplit/traces/fw1_10K_trace 25
 ```
 

@@ -7,14 +7,29 @@
 
 namespace cppacl::detail {
 
+// Keep both masks outside the page-offset window that delays loads on Skylake Xeon
+// when gather is in flight. Named memory operands retain the alignment at link time.
+alignas(128) inline constexpr uint32_t dfa_input_shuffle[]{
+    0x00000000, 0x04040404, 0x08080808, 0x0c0c0c0c,
+    0x00000000, 0x04040404, 0x08080808, 0x0c0c0c0c,
+    0x00000000, 0x04040404, 0x08080808, 0x0c0c0c0c,
+    0x00000000, 0x04040404, 0x08080808, 0x0c0c0c0c,
+};
+alignas(128) inline constexpr uint32_t dfa_group_shuffle[]{
+    0xffffff00, 0xffffff04, 0xffffff08, 0xffffff0c,
+    0xffffff00, 0xffffff04, 0xffffff08, 0xffffff0c,
+    0xffffff00, 0xffffff04, 0xffffff08, 0xffffff0c,
+    0xffffff00, 0xffffff04, 0xffffff08, 0xffffff0c,
+};
+
 __attribute__((target("avx512f,avx512bw,avx512cd")))
 inline __m512i transition_address_avx512(__m512i input, __m512i low, __m512i high) {
     const auto mask = _mm512_set1_epi32(address_mask);
-    const auto lane = _mm512_set_epi32(12, 8, 4, 0, 12, 8, 4, 0, 12, 8, 4, 0, 12, 8, 4, 0);
-    const auto pick = _mm512_mullo_epi32(lane, _mm512_set1_epi32(0x01010101));
-    const auto repeated = _mm512_shuffle_epi8(input, pick);
-    const auto offset_byte = _mm512_add_epi8(_mm512_srli_epi32(repeated, 30),
-                                             _mm512_or_si512(lane, _mm512_set1_epi32(0xffffff00)));
+    __m512i repeated;
+    asm("vpshufb {%2, %1, %0|%0, %1, %2}" : "=v"(repeated) : "v"(input), "m"(dfa_input_shuffle));
+    __m512i offset_byte;
+    asm("vpaddb {%2, %1, %0|%0, %1, %2}" : "=v"(offset_byte)
+        : "v"(_mm512_srli_epi32(repeated, 30)), "m"(dfa_group_shuffle));
     const auto dfa = _mm512_sub_epi32(_mm512_srli_epi32(repeated, 24),
                                      _mm512_shuffle_epi8(high, offset_byte));
     const auto greater = _mm512_cmpgt_epi8_mask(repeated, high);
@@ -28,11 +43,11 @@ inline __m512i transition_address_avx512(__m512i input, __m512i low, __m512i hig
 __attribute__((target("avx512f,avx512bw,avx512cd,avx512vl")))
 inline __m256i transition_address_avx512(__m256i input, __m256i low, __m256i high) {
     const auto mask = _mm256_set1_epi32(address_mask);
-    const auto lane = _mm256_set_epi32(12, 8, 4, 0, 12, 8, 4, 0);
-    const auto pick = _mm256_mullo_epi32(lane, _mm256_set1_epi32(0x01010101));
-    const auto repeated = _mm256_shuffle_epi8(input, pick);
-    const auto offset_byte = _mm256_add_epi8(_mm256_srli_epi32(repeated, 30),
-                                             _mm256_or_si256(lane, _mm256_set1_epi32(0xffffff00)));
+    __m256i repeated;
+    asm("vpshufb {%2, %1, %0|%0, %1, %2}" : "=v"(repeated) : "v"(input), "m"(dfa_input_shuffle));
+    __m256i offset_byte;
+    asm("vpaddb {%2, %1, %0|%0, %1, %2}" : "=v"(offset_byte)
+        : "v"(_mm256_srli_epi32(repeated, 30)), "m"(dfa_group_shuffle));
     const auto dfa = _mm256_sub_epi32(_mm256_srli_epi32(repeated, 24),
                                      _mm256_shuffle_epi8(high, offset_byte));
     const auto greater = _mm256_cmpgt_epi8_mask(repeated, high);

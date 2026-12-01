@@ -156,6 +156,8 @@ constexpr unsigned edge_size_classes = edge_block + max_edge_capacity / edge_blo
 constexpr std::size_t pool_block_bytes = 0x800000;
 static_assert(max_edge_capacity <= std::numeric_limits<decltype(Node::capacity)>::max());
 
+struct BuildPoolLimit {};
+
 class Pool {
     struct alignas(build_pool_alignment) Block {
         Block *next;
@@ -166,7 +168,7 @@ class Pool {
     struct Free { Free *next; };
 
 public:
-    Pool() = default;
+    explicit Pool(std::size_t available_bytes) : available_bytes_(available_bytes) {}
     Pool(const Pool &) = delete;
     Pool &operator=(const Pool &) = delete;
 
@@ -175,6 +177,7 @@ public:
     void clear() {
         while (block_) {
             auto *next = block_->next;
+            available_bytes_ += block_->allocation_bytes;
 #if defined(__linux__)
             ::munmap(block_, block_->allocation_bytes);
 #else
@@ -196,8 +199,10 @@ public:
         return used;
     }
 
+    std::size_t available_bytes() const { return available_bytes_; }
+
     bool add_block(std::size_t payload_bytes) {
-        if (payload_bytes > std::numeric_limits<std::size_t>::max() - sizeof(Block)) return false;
+        if (available_bytes_ < sizeof(Block) || payload_bytes > available_bytes_ - sizeof(Block)) return false;
         const auto bytes = sizeof(Block) + payload_bytes;
 #if defined(__linux__)
         // Returning a whole mapping releases its resident pages before index allocation.
@@ -213,6 +218,7 @@ public:
         if (!memory) return false;
 #endif
         block_ = ::new (memory) Block{block_, memory + sizeof(Block), payload_bytes, bytes};
+        available_bytes_ -= bytes;
         return true;
     }
 
@@ -222,7 +228,11 @@ public:
         }
         bytes = align_to(bytes, build_pool_alignment);
         if (!block_ || bytes > block_->remaining) {
-            if (!add_block(std::max(bytes, pool_block_bytes))) throw std::bad_alloc();
+            if (available_bytes_ < sizeof(Block) || bytes > available_bytes_ - sizeof(Block)) {
+                throw BuildPoolLimit{};
+            }
+            const auto payload = std::min(std::max(bytes, pool_block_bytes), available_bytes_ - sizeof(Block));
+            if (!add_block(payload)) throw std::bad_alloc();
         }
         auto *result = block_->cursor;
         block_->cursor += bytes;
@@ -288,6 +298,7 @@ private:
         return construct<T>(scratch(bytes), count);
     }
 
+    std::size_t available_bytes_;
     Block *block_ = nullptr;
     Node *free_nodes_ = nullptr;
     Free *free_matches_ = nullptr;
@@ -445,9 +456,12 @@ BuildRule *sort_rules(BuildRule *head) {
 
 class Builder {
 public:
-    explicit Builder(unsigned categories) : categories_(categories) {}
+    Builder(unsigned categories, std::size_t max_build_bytes)
+        : pool_(max_build_bytes ? max_build_bytes : std::numeric_limits<std::size_t>::max()),
+          categories_(categories) {}
 
     std::byte *scratch(std::size_t bytes) { return pool_.scratch(bytes); }
+    std::size_t max_accepted_growth() const { return max_accepted_growth_; }
 
     RuntimeIndex build(BuildRule *rules, unsigned growth, std::size_t max_bytes,
                        const IndexAllocation &allocation) {
@@ -455,6 +469,7 @@ public:
         unsigned count = 0;
         while (rules) {
             auto candidate = build_one(rules, growth);
+            max_accepted_growth_ = std::max(max_accepted_growth_, candidate.max_accepted_growth);
             BuildRule *remaining = nullptr;
             if (candidate.last) {
                 if (count + 1 == tries.size()) throw std::length_error("ACL exceeds eight Tries");
@@ -477,7 +492,7 @@ public:
         // the index. Require an estimated saving of one slab in either phase.
         const auto ceiling = std::min(pool_.used_bytes(), plan.bytes);
         if (ceiling >= pool_block_bytes && plan.compact_bytes <= ceiling - pool_block_bytes) {
-            Pool compact;
+            Pool compact(pool_.available_bytes());
             if (compact.add_block(static_cast<std::size_t>(plan.compact_bytes))) {
                 for (unsigned i = 0; i < count; ++i) {
                     tries[i].root = copy_for_index(*tries[i].root, compact);
@@ -495,6 +510,7 @@ private:
     struct Candidate {
         BuildTrie trie;
         BuildRule *last = nullptr;
+        std::size_t max_accepted_growth = 0;
     };
 
     Candidate build_one(BuildRule *&rules, unsigned growth) {
@@ -515,10 +531,12 @@ private:
         trie.root = make_node();
         auto *previous = rules;
         for (auto *rule = rules; rule; rule = rule->next) {
-            if (insert(trie.root, *rule) > growth) {
+            const auto increase = insert(trie.root, *rule);
+            if (increase > growth) {
                 candidate.last = previous;
                 break;
             }
+            candidate.max_accepted_growth = std::max(candidate.max_accepted_growth, increase);
             previous = rule;
         }
         return candidate;
@@ -863,55 +881,67 @@ private:
 
     Pool pool_;
     std::size_t live_nodes_ = 0;
+    std::size_t max_accepted_growth_ = 0;
     unsigned categories_;
 };
 
 template <typename LoadRule>
+BuildRule *load_build_rules(std::byte *storage, BuildConfig &config, std::size_t count,
+                            unsigned fields, LoadRule load) {
+    auto *records = reinterpret_cast<BuildRule *>(storage);
+    auto *wildness = reinterpret_cast<uint32_t *>(storage + count * sizeof(BuildRule));
+    std::uninitialized_default_construct_n(wildness, count * fields);
+    BuildRule *head = nullptr;
+    std::size_t active = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        BuildRule record;
+        record.next = head;
+        record.config = &config;
+        record.wildness = wildness + active * fields;
+        if (!load(record, i)) continue;
+        head = ::new (records + active++) BuildRule(record);
+    }
+    if (!head) throw std::invalid_argument("no ACL rules for the configured categories");
+
+    for (auto *rule = head; rule; rule = rule->next) {
+        if (const auto *extension = rule->extension) {
+            rule->wildness[0] = extension->first.words == all_bytes.words ? 100 : 0;
+            for (std::size_t i = 0; i < extension->fields.size(); ++i) {
+                rule->wildness[i + 1] = extension->fields[i].wildness;
+            }
+            rule->wildness[extension->fields.size() + 1] = 100;
+        } else {
+            for (unsigned i = 0; i < config.count; ++i) {
+                const auto &def = config.fields[i];
+                const auto field = read_rule_field(rule->record, def.field_index);
+                rule->wildness[def.field_index] = field_wildness(def.type, def.size * 8, field);
+            }
+        }
+    }
+    return head;
+}
+
+template <typename LoadRule>
 RuntimeIndex build_tries(const BuildConfig &initial, std::size_t count, unsigned fields, LoadRule load,
-                         unsigned categories, std::size_t max_bytes,
+                         unsigned categories, std::size_t max_index_bytes, std::size_t max_build_bytes,
                          const IndexAllocation &allocation) {
     static_assert(std::is_trivially_destructible_v<BuildRule>);
     const auto record_bytes = sizeof(BuildRule) + fields * sizeof(uint32_t);
     if (count > std::numeric_limits<std::size_t>::max() / record_bytes) throw std::bad_alloc();
 
-    for (auto growth = max_bytes ? max_growth : min_growth;; growth /= 2) {
+    for (auto growth = max_index_bytes ? max_growth : min_growth;; growth /= 2) {
         auto config = initial;
-        Builder builder(categories);
-        auto *storage = builder.scratch(count * record_bytes);
-        auto *records = reinterpret_cast<BuildRule *>(storage);
-        auto *wildness = reinterpret_cast<uint32_t *>(storage + count * sizeof(BuildRule));
-        std::uninitialized_default_construct_n(wildness, count * fields);
-        BuildRule *head = nullptr;
-        std::size_t active = 0;
-        for (std::size_t i = 0; i < count; ++i) {
-            BuildRule record;
-            record.next = head;
-            record.config = &config;
-            record.wildness = wildness + active * fields;
-            if (!load(record, i)) continue;
-            head = ::new (records + active++) BuildRule(record);
-        }
-        if (!head) throw std::invalid_argument("no ACL rules for the configured categories");
-
-        for (auto *rule = head; rule; rule = rule->next) {
-            if (const auto *extension = rule->extension) {
-                rule->wildness[0] = extension->first.words == all_bytes.words ? 100 : 0;
-                for (std::size_t i = 0; i < extension->fields.size(); ++i) {
-                    rule->wildness[i + 1] = extension->fields[i].wildness;
-                }
-                rule->wildness[extension->fields.size() + 1] = 100;
-            } else {
-                for (unsigned i = 0; i < config.count; ++i) {
-                    const auto &def = config.fields[i];
-                    const auto field = read_rule_field(rule->record, def.field_index);
-                    rule->wildness[def.field_index] = field_wildness(def.type, def.size * 8, field);
-                }
-            }
-        }
-
+        Builder builder(categories, max_build_bytes);
         try {
-            return builder.build(head, growth, max_bytes, allocation);
+            auto *storage = builder.scratch(count * record_bytes);
+            auto *head = load_build_rules(storage, config, count, fields, load);
+            return builder.build(head, growth, max_index_bytes, allocation);
+        } catch (const BuildPoolLimit &) {
+            if (growth == min_growth) throw std::length_error("ACL build pool exceeds the requested memory limit");
         } catch (const IndexSizeLimit &) {
+            // A lower threshold that still accepts every previous insertion
+            // produces the same splits and index size.
+            while (growth > min_growth && growth / 2 >= builder.max_accepted_growth()) growth /= 2;
             if (growth == min_growth) throw std::length_error("ACL index exceeds the requested memory limit");
         }
     }
@@ -920,14 +950,16 @@ RuntimeIndex build_tries(const BuildConfig &initial, std::size_t count, unsigned
 } // namespace
 
 RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
-                         unsigned categories, std::size_t max_bytes, IndexPagePolicy pages) {
+                         unsigned categories, std::size_t max_index_bytes, IndexPagePolicy pages,
+                         std::size_t max_build_bytes) {
     if (rules.empty()) return {};
     const auto fields = rules.front()->fields.size();
     const auto load = [&](BuildRule &record, std::size_t i) {
         record.extension = rules[i];
         return true;
     };
-    return build_tries(wrapper_config(layout, *rules.front()), rules.size(), fields + 2, load, categories, max_bytes,
+    return build_tries(wrapper_config(layout, *rules.front()), rules.size(), fields + 2, load,
+                       categories, max_index_bytes, max_build_bytes,
                        {std::pmr::get_default_resource(), pages});
 }
 
@@ -944,7 +976,7 @@ RuntimeIndex build_index(const AclConfig &configuration, NativeRules rules,
         return (read_rule_header(rule.record).category_mask & categories_mask) != 0;
     };
     return build_tries(config, rules.count, definitions.size(), load,
-                       configuration.categories, configuration.max_index_bytes,
+                       configuration.categories, configuration.max_index_bytes, configuration.max_build_bytes,
                        {memory, configuration.index_pages, socket_id});
 }
 
