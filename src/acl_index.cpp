@@ -5,6 +5,7 @@
 #include "acl_internal.h"
 
 #include <algorithm>
+#include <limits>
 #include <new>
 #include <stdexcept>
 
@@ -13,6 +14,7 @@ namespace {
 
 constexpr unsigned dfa_group = 64;
 constexpr unsigned qrange_limit = 5;
+constexpr unsigned bitmap_word_bits = std::numeric_limits<uint32_t>::digits;
 constexpr std::size_t match_alignment = 16;
 
 using DenseTransitions = std::array<Transition, alphabet_size>;
@@ -23,8 +25,17 @@ DenseTransitions expand_edges(const Node &node, bool resolved) {
     for (unsigned i = 0; i < node.edge_count; ++i) {
         const auto &edge = node.edges[i];
         const auto value = resolved ? edge.child->encoded : i;
-        for (unsigned byte = 0; byte < alphabet_size; ++byte) {
-            if (edge.bytes.test(byte)) dense[byte] = value;
+        for (std::size_t word = 0; word < edge.bytes.words.size(); ++word) {
+            auto bits = edge.bytes.words[word];
+            auto *out = dense.data() + word * bitmap_word_bits;
+            if (bits == UINT32_MAX) {
+                std::fill_n(out, bitmap_word_bits, value);
+                continue;
+            }
+            while (bits) {
+                out[__builtin_ctz(bits)] = value;
+                bits &= bits - 1;
+            }
         }
     }
     return dense;
@@ -56,23 +67,23 @@ struct Counts {
 
 unsigned count_runs(const ByteMask &mask, bool selected) {
     unsigned runs = 0;
-    bool previous = !selected;
-    const auto scan = [&](unsigned first, unsigned last) {
-        for (unsigned byte = first; byte < last; ++byte) {
-            const bool bit = mask.test(byte);
-            if (bit == selected && previous != selected) ++runs;
-            previous = bit;
-        }
-    };
-    // QRANGE treats the byte values as signed.
-    scan(128, alphabet_size);
-    scan(0, 128);
+    uint32_t previous = 0;
+    constexpr auto half = all_bytes.words.size() / 2;
+    // In signed byte order, the high half comes first.
+    for (std::size_t i = 0; i < mask.words.size(); ++i) {
+        const auto word = mask.words[(i + half) % mask.words.size()];
+        const uint32_t bits = selected ? word : ~word;
+        const uint32_t preceding = (bits << 1) | previous;
+        runs += __builtin_popcount(bits & ~preceding);
+        previous = bits >> (bitmap_word_bits - 1);
+    }
     return runs;
 }
 
 unsigned count_fanout(const Node &node) {
     auto runs = count_runs(node.bytes, false);
-    for (unsigned i = 0; i < node.edge_count; ++i) {
+    // A DFA node only needs to exceed the QRANGE limit.
+    for (unsigned i = 0; i < node.edge_count && runs <= qrange_limit; ++i) {
         runs += count_runs(node.edges[i].bytes, true);
     }
     return runs;

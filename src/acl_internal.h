@@ -138,10 +138,13 @@ struct Node {
     unsigned min_add;
     unsigned references;
     MatchResult *match;
-    Node *next_free;
+    // Only live nodes have an encoding. Recycled nodes store the free-list link.
+    union {
+        Transition encoded;
+        Node *next_free;
+    };
 
     // Runtime indices are assigned after all Trie roots are known.
-    Transition encoded;
     NodeType type;
     unsigned entries;
     std::array<uint8_t, 4> dfa_slots;

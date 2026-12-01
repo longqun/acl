@@ -113,10 +113,9 @@ namespace {
 
 constexpr unsigned min_growth = 0x800;
 constexpr unsigned max_growth = 0x4000;
-constexpr unsigned edge_block_shift = 5;
-constexpr unsigned edge_block = 1u << edge_block_shift;
+constexpr unsigned edge_block = 32;
 constexpr unsigned max_edge_capacity = 2 * alphabet_size;
-constexpr unsigned edge_size_classes = edge_block_shift + max_edge_capacity / edge_block;
+constexpr unsigned edge_size_classes = edge_block + max_edge_capacity / edge_block - 1;
 
 class Pool {
     struct alignas(8) Block {
@@ -125,10 +124,6 @@ class Pool {
         std::size_t remaining;
     };
     struct Free { Free *next; };
-    struct Bin {
-        std::size_t size = 0;
-        Free *head = nullptr;
-    };
 
     static constexpr std::size_t block_bytes = 0x800000;
     static constexpr std::size_t alignment = 8;
@@ -176,17 +171,22 @@ public:
         return node;
     }
 
-    MatchResult *match() { return allocate<MatchResult>(1); }
-    Edge *edges(unsigned count) { return allocate<Edge>(count); }
+    MatchResult *match() { return allocate<MatchResult>(1, free_matches_); }
+    Edge *edges(unsigned count) { return allocate<Edge>(count, free_edges_[edge_size_class(count)]); }
 
     void recycle(Node *node) {
         node->next_free = free_nodes_;
         free_nodes_ = node;
     }
-    void recycle(MatchResult *match) { recycle_block(match, sizeof(*match)); }
-    void recycle(Edge *edges, unsigned count) { recycle_block(edges, sizeof(*edges) * count); }
+    void recycle(MatchResult *match) { put(match, free_matches_); }
+    void recycle(Edge *edges, unsigned count) { put(edges, free_edges_[edge_size_class(count)]); }
 
 private:
+    static unsigned edge_size_class(unsigned capacity) {
+        if (capacity <= edge_block) return capacity - 1;
+        return edge_block + capacity / edge_block - 2;
+    }
+
     static void *take(Free *&head) {
         auto *block = head;
         head = block->next;
@@ -205,37 +205,20 @@ private:
     }
 
     template <typename T>
-    T *allocate(unsigned count) {
+    T *allocate(unsigned count, Free *&head) {
         const auto bytes = sizeof(T) * count;
-        for (auto &bin : bins_) {
-            if (bin.size == bytes && bin.head) {
-                auto *block = take(bin.head);
-                std::memset(block, 0, bytes);
-                return construct<T>(block, count);
-            }
+        if (head) {
+            auto *block = take(head);
+            std::memset(block, 0, bytes);
+            return construct<T>(block, count);
         }
         return construct<T>(scratch(bytes), count);
     }
 
-    void recycle_block(void *block, std::size_t bytes) {
-        for (auto &bin : bins_) {
-            if (bin.size == bytes) {
-                put(block, bin.head);
-                return;
-            }
-        }
-        for (auto &bin : bins_) {
-            if (bin.size == 0) {
-                bin = {bytes, ::new (block) Free{nullptr}};
-                return;
-            }
-        }
-    }
-
     Block *block_ = nullptr;
     Node *free_nodes_ = nullptr;
-    // Match results use one size class in addition to the edge arrays.
-    std::array<Bin, edge_size_classes + 1> bins_{};
+    Free *free_matches_ = nullptr;
+    std::array<Free *, edge_size_classes> free_edges_{};
 };
 
 struct BuildConfig {
@@ -439,9 +422,7 @@ private:
 
     void reserve(Node *node, unsigned count) {
         if (count <= node->capacity) return;
-        unsigned capacity = 1;
-        while (capacity < count && capacity < edge_block) capacity *= 2;
-        if (capacity < count) capacity = align_to(count, edge_block);
+        const auto capacity = count <= edge_block ? count : align_to(count, edge_block);
         assert(capacity <= max_edge_capacity);
         auto *edges = pool_.edges(capacity);
         if (node->capacity) {
@@ -456,7 +437,7 @@ private:
         auto *out = make_node();
         out->bytes = node->bytes;
         if (node->edge_count) {
-            reserve(out, node->capacity);
+            reserve(out, node->edge_count);
             out->edge_count = node->edge_count;
             for (unsigned i = 0; i < out->edge_count; ++i) {
                 if (!node->edges[i].child) continue;
