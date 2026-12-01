@@ -26,12 +26,15 @@ enum BitmapIntersection : unsigned {
 };
 
 struct ByteMask {
-    std::array<uint32_t, 8> words;
+    static constexpr unsigned word_bits = std::numeric_limits<uint32_t>::digits;
+    std::array<uint32_t, alphabet_size / word_bits> words;
 
     static ByteMask interval(unsigned first, unsigned last);
     static ByteMask matching(unsigned value, unsigned mask);
-    void set(unsigned byte) { words[byte / 32] |= uint32_t{1} << (byte % 32); }
-    bool test(unsigned byte) const { return (words[byte / 32] & (uint32_t{1} << (byte % 32))) != 0; }
+    void set(unsigned byte) { words[byte / word_bits] |= uint32_t{1} << (byte % word_bits); }
+    bool test(unsigned byte) const {
+        return (words[byte / word_bits] & (uint32_t{1} << (byte % word_bits))) != 0;
+    }
     bool empty() const;
     unsigned intersection(const ByteMask &other, ByteMask &common) const;
     bool remove(const ByteMask &other);
@@ -133,10 +136,12 @@ struct Edge {
 struct Node {
     ByteMask bytes;
     Edge *edges;
-    unsigned edge_count;
-    unsigned capacity;
-    unsigned min_add;
     unsigned references;
+    uint16_t edge_count;
+    uint16_t capacity;
+    uint16_t min_add;
+    uint16_t entries;
+    NodeType type;
     MatchResult *match;
     // Only live nodes have an encoding. Recycled nodes store the free-list link.
     union {
@@ -144,9 +149,6 @@ struct Node {
         Node *next_free;
     };
 
-    // Runtime indices are assigned after all Trie roots are known.
-    NodeType type;
-    unsigned entries;
     std::array<uint8_t, 4> dfa_slots;
 };
 

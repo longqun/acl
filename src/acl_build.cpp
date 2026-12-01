@@ -14,17 +14,29 @@ namespace cppacl::detail {
 
 ByteMask ByteMask::interval(unsigned first, unsigned last) {
     ByteMask result{};
-    for (unsigned byte = 0; byte < alphabet_size; ++byte) {
-        if (byte >= first && byte <= last) result.set(byte);
-    }
+    if (first >= alphabet_size || first > last) return result;
+
+    const auto end = std::min(last, alphabet_size - 1);
+    const auto first_word = first / word_bits;
+    const auto last_word = end / word_bits;
+    std::fill(result.words.begin() + first_word, result.words.begin() + last_word + 1, UINT32_MAX);
+    result.words[first_word] &= UINT32_MAX << (first % word_bits);
+    result.words[last_word] &= UINT32_MAX >> (word_bits - 1 - end % word_bits);
     return result;
 }
 
 ByteMask ByteMask::matching(unsigned value, unsigned mask) {
     ByteMask result{};
     value &= mask;
-    for (unsigned byte = 0; byte < alphabet_size; ++byte) {
-        if ((byte & mask) == value) result.set(byte);
+    auto pattern = uint32_t{1} << (value % word_bits);
+    // Replicate the low-bit pattern at every wildcard bit within the word.
+    for (unsigned bit = 1; bit < word_bits; bit *= 2) {
+        if (!(mask & bit)) pattern |= pattern << bit;
+    }
+    const auto high_mask = mask / word_bits;
+    const auto high_value = value / word_bits;
+    for (unsigned word = 0; word < result.words.size(); ++word) {
+        if ((word & high_mask) == high_value) result.words[word] = pattern;
     }
     return result;
 }
@@ -116,6 +128,7 @@ constexpr unsigned max_growth = 0x4000;
 constexpr unsigned edge_block = 32;
 constexpr unsigned max_edge_capacity = 2 * alphabet_size;
 constexpr unsigned edge_size_classes = edge_block + max_edge_capacity / edge_block - 1;
+static_assert(max_edge_capacity <= std::numeric_limits<decltype(Node::capacity)>::max());
 
 class Pool {
     struct alignas(8) Block {
@@ -467,7 +480,7 @@ private:
         auto slot = node->min_add;
         while (node->edges[slot].child) ++slot;
         node->edges[slot] = {bytes, child};
-        node->edge_count = std::max(node->edge_count, slot + 1);
+        node->edge_count = std::max<unsigned>(node->edge_count, slot + 1);
         node->bytes.include(bytes);
         ++child->references;
     }

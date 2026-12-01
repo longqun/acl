@@ -14,7 +14,6 @@ namespace {
 
 constexpr unsigned dfa_group = 64;
 constexpr unsigned qrange_limit = 5;
-constexpr unsigned bitmap_word_bits = std::numeric_limits<uint32_t>::digits;
 constexpr std::size_t match_alignment = 16;
 
 using DenseTransitions = std::array<Transition, alphabet_size>;
@@ -27,9 +26,9 @@ DenseTransitions expand_edges(const Node &node, bool resolved) {
         const auto value = resolved ? edge.child->encoded : i;
         for (std::size_t word = 0; word < edge.bytes.words.size(); ++word) {
             auto bits = edge.bytes.words[word];
-            auto *out = dense.data() + word * bitmap_word_bits;
+            auto *out = dense.data() + word * ByteMask::word_bits;
             if (bits == UINT32_MAX) {
-                std::fill_n(out, bitmap_word_bits, value);
+                std::fill_n(out, ByteMask::word_bits, value);
                 continue;
             }
             while (bits) {
@@ -55,6 +54,7 @@ uint32_t write_ranges(const DenseTransitions &dense, Transition *out, [[maybe_un
         out[++range] = next;
         previous = next;
     }
+    assert(range + 1 == entries);
     return bounds;
 }
 
@@ -75,7 +75,7 @@ unsigned count_runs(const ByteMask &mask, bool selected) {
         const uint32_t bits = selected ? word : ~word;
         const uint32_t preceding = (bits << 1) | previous;
         runs += __builtin_popcount(bits & ~preceding);
-        previous = bits >> (bitmap_word_bits - 1);
+        previous = bits >> (ByteMask::word_bits - 1);
     }
     return runs;
 }
@@ -156,23 +156,19 @@ public:
                 for (unsigned i = 0; i < node.dfa_slots.size(); ++i) {
                     auxiliary |= (i - node.dfa_slots[i]) * dfa_group << (i * 8);
                 }
-                std::fill_n(table_ + address, node.entries, no_match);
                 break;
             case Single:
                 address = single_++;
                 auxiliary = signed_bounds_end;
-                table_[address] = no_match;
                 break;
             case QRange:
                 address = qrange_;
                 qrange_ += node.entries;
-                auxiliary = write_ranges(expand_edges(node, false), table_ + address, node.entries);
                 break;
             default:
                 throw std::logic_error("invalid ACL node type");
         }
-        node.encoded = transition(node.type, address, auxiliary);
-
+        // Reserve the parent slot first, then emit transitions after its children are encoded.
         for (unsigned i = 0; i < node.edge_count; ++i) emit(*node.edges[i].child);
         auto *out = table_ + address;
         if (node.type == Single) {
@@ -184,9 +180,9 @@ public:
                             dense.data() + group * dfa_group, dfa_group * sizeof(Transition));
             }
         } else {
-            write_ranges(expand_edges(node, true), out, node.entries);
+            auxiliary = write_ranges(expand_edges(node, true), out, node.entries);
         }
-        return node.encoded;
+        return node.encoded = transition(node.type, address, auxiliary);
     }
 
 private:
