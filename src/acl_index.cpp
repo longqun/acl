@@ -24,8 +24,14 @@ DenseTransitions expand_edges(const Node &node, bool resolved) {
     for (unsigned i = 0; i < node.edge_count; ++i) {
         const auto &edge = node.edges[i];
         const auto value = resolved ? edge.child->encoded : i;
-        for (std::size_t word = 0; word < edge.bytes.words.size(); ++word) {
-            auto bits = edge.bytes.words[word];
+        if (edge.mask.is_interval()) {
+            const auto range = edge.mask.interval();
+            std::fill_n(dense.data() + range.first, range.last - range.first + 1, value);
+            continue;
+        }
+        const auto &words = edge.mask.dense()->bytes.words;
+        for (std::size_t word = 0; word < words.size(); ++word) {
+            auto bits = words[word];
             auto *out = dense.data() + word * ByteMask::word_bits;
             if (bits == UINT32_MAX) {
                 std::fill_n(out, ByteMask::word_bits, value);
@@ -84,7 +90,16 @@ unsigned count_fanout(const Node &node) {
     auto runs = count_runs(node.bytes, false);
     // A DFA node only needs to exceed the QRANGE limit.
     for (unsigned i = 0; i < node.edge_count && runs <= qrange_limit; ++i) {
-        runs += count_runs(node.edges[i].bytes, true);
+        const auto &mask = node.edges[i].mask;
+        if (const auto *dense = mask.dense()) {
+            runs += count_runs(dense->bytes, true);
+        } else {
+            const auto range = mask.interval();
+            // A partial interval spanning the sign boundary appears at both ends of the scan.
+            const bool crosses_sign = range.first < alphabet_size / 2 && range.last >= alphabet_size / 2;
+            const bool covers_all = range.first == 0 && range.last == alphabet_size - 1;
+            runs += 1 + (crosses_sign && !covers_all);
+        }
     }
     return runs;
 }

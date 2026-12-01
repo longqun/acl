@@ -123,6 +123,27 @@ Field make_field(FieldType type, unsigned size, uint64_t value, uint64_t limit) 
 
 namespace {
 
+bool find_interval(const ByteMask &bytes, ByteInterval &range) {
+    unsigned first_word = 0;
+    while (first_word < bytes.words.size() && bytes.words[first_word] == 0) ++first_word;
+    if (first_word == bytes.words.size()) return false;
+
+    unsigned last_word = bytes.words.size() - 1;
+    while (bytes.words[last_word] == 0) --last_word;
+
+    const auto first_bit = static_cast<unsigned>(__builtin_ctz(bytes.words[first_word]));
+    const auto last_zeros = static_cast<unsigned>(__builtin_clz(bytes.words[last_word]));
+    range.first = first_word * ByteMask::word_bits + first_bit;
+    range.last = (last_word + 1) * ByteMask::word_bits - 1 - last_zeros;
+
+    const auto first_bits = UINT32_MAX << first_bit;
+    const auto last_bits = UINT32_MAX >> last_zeros;
+    if (first_word == last_word) return bytes.words[first_word] == (first_bits & last_bits);
+    if (bytes.words[first_word] != first_bits || bytes.words[last_word] != last_bits) return false;
+    return std::all_of(bytes.words.begin() + first_word + 1, bytes.words.begin() + last_word,
+                       [](uint32_t word) { return word == UINT32_MAX; });
+}
+
 constexpr unsigned min_growth = 0x800;
 constexpr unsigned max_growth = 0x4000;
 constexpr unsigned edge_block = 32;
@@ -185,6 +206,7 @@ public:
     }
 
     MatchResult *match() { return allocate<MatchResult>(1, free_matches_); }
+    DenseEdgeMask *mask() { return allocate<DenseEdgeMask>(1, free_masks_); }
     Edge *edges(unsigned count) { return allocate<Edge>(count, free_edges_[edge_size_class(count)]); }
 
     void recycle(Node *node) {
@@ -192,6 +214,7 @@ public:
         free_nodes_ = node;
     }
     void recycle(MatchResult *match) { put(match, free_matches_); }
+    void recycle(DenseEdgeMask *mask) { put(mask, free_masks_); }
     void recycle(Edge *edges, unsigned count) { put(edges, free_edges_[edge_size_class(count)]); }
 
 private:
@@ -231,6 +254,7 @@ private:
     Block *block_ = nullptr;
     Node *free_nodes_ = nullptr;
     Free *free_matches_ = nullptr;
+    Free *free_masks_ = nullptr;
     std::array<Free *, edge_size_classes> free_edges_{};
 };
 
@@ -417,10 +441,39 @@ private:
         if (--node->references == 0) free_node(node);
     }
 
+    void release_mask(DenseEdgeMask *mask) {
+        assert(!mask || mask->references);
+        if (mask && --mask->references == 0) pool_.recycle(mask);
+    }
+
+    void set_mask(EdgeMask &target, const ByteMask &bytes) {
+        auto *old = target.dense();
+        ByteInterval range;
+        if (find_interval(bytes, range)) {
+            target = EdgeMask::from_interval(range);
+            release_mask(old);
+            return;
+        }
+        if (old && old->references == 1) {
+            old->bytes = bytes;
+            return;
+        }
+        // A copied node can still share the old mask with another branch.
+        auto *next = pool_.mask();
+        next->bytes = bytes;
+        next->references = 1;
+        target = EdgeMask::from_dense(next);
+        release_mask(old);
+    }
+
     void free_node(Node *node) {
         assert(node->references == 0);
         for (unsigned i = 0; i < node->edge_count; ++i) {
-            if (auto *child = node->edges[i].child) release(child);
+            const auto &edge = node->edges[i];
+            if (auto *child = edge.child) {
+                release_mask(edge.mask.dense());
+                release(child);
+            }
         }
         if (node->match) pool_.recycle(node->match);
         if (node->capacity) pool_.recycle(node->edges, node->capacity);
@@ -456,6 +509,7 @@ private:
                 if (!node->edges[i].child) continue;
                 out->edges[i] = node->edges[i];
                 ++out->edges[i].child->references;
+                if (auto *mask = out->edges[i].mask.dense()) ++mask->references;
             }
         }
         if (node->match) {
@@ -469,8 +523,11 @@ private:
         // Coalesce by child across all live edges. The starting slot applies
         // only to insertion, so merge can still visit its original edges.
         for (unsigned i = 0; i < node->edge_count; ++i) {
-            if (node->edges[i].child == child) {
-                node->edges[i].bytes.include(bytes);
+            auto &edge = node->edges[i];
+            if (edge.child == child) {
+                auto merged = edge.mask.bits();
+                merged.include(bytes);
+                set_mask(edge.mask, merged);
                 node->bytes.include(bytes);
                 return;
             }
@@ -479,7 +536,9 @@ private:
         reserve(node, node->edge_count + 1);
         auto slot = node->min_add;
         while (node->edges[slot].child) ++slot;
-        node->edges[slot] = {bytes, child};
+        auto &edge = node->edges[slot];
+        set_mask(edge.mask, bytes);
+        edge.child = child;
         node->edge_count = std::max<unsigned>(node->edge_count, slot + 1);
         node->bytes.include(bytes);
         ++child->references;
@@ -495,7 +554,7 @@ private:
             if (node->edges[i].child) continue;
             auto &last = node->edges[node->edge_count - 1];
             node->edges[i] = last;
-            last.child = nullptr;
+            last = {};
             trim_edges(node);
         }
     }
@@ -545,7 +604,7 @@ private:
                     const auto &other = b->edges[j];
                     if (!other.child || source == other.child) continue;
                     ByteMask common;
-                    if (!(node->edges[i].bytes.intersection(other.bytes, common) & Overlap)) continue;
+                    if (!node->edges[i].mask.overlaps(other.mask, common)) continue;
 
                     auto *child = merge(source, other.child);
                     if (child == source) continue;
@@ -554,11 +613,15 @@ private:
                     add_edge(node, common, child);
 
                     auto &updated = node->edges[i];
-                    if (!updated.bytes.remove(common)) {
+                    auto remainder = updated.mask.bits();
+                    if (!remainder.remove(common)) {
+                        release_mask(updated.mask.dense());
+                        updated.mask = {};
                         release(std::exchange(updated.child, nullptr));
                         --retained_a;
                         break;
                     }
+                    set_mask(updated.mask, remainder);
                 }
             }
             node->min_add = min_add_c;
@@ -571,7 +634,7 @@ private:
             uses_b = true;
             for (unsigned j = 0; j < b->edge_count; ++j) {
                 const auto &other = b->edges[j];
-                auto remainder = other.bytes;
+                auto remainder = other.mask.bits();
                 if (remainder.remove(overlap)) add_edge(node, remainder, other.child);
             }
         }

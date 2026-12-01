@@ -3,6 +3,7 @@
 
 #include "acl_context.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -128,8 +129,59 @@ constexpr unsigned node_type(Transition value) { return uint32_t(value) >> type_
 constexpr bool is_match(Transition value) { return (value & match_bit) != 0; }
 
 struct Node;
-struct Edge {
+struct ByteInterval {
+    unsigned first;
+    unsigned last;
+};
+
+struct DenseEdgeMask {
     ByteMask bytes;
+    unsigned references;
+};
+
+struct EdgeMask {
+    // The tag bit comes before the two byte endpoints. Dense masks use an aligned pointer.
+    static constexpr uintptr_t interval_tag = 1;
+    static constexpr unsigned last_shift = 1 + 8;
+    uintptr_t storage;
+
+    static EdgeMask from_interval(ByteInterval range) {
+        return {interval_tag | (uintptr_t{range.first} << 1) | (uintptr_t{range.last} << last_shift)};
+    }
+    static EdgeMask from_dense(DenseEdgeMask *mask) { return {reinterpret_cast<uintptr_t>(mask)}; }
+    bool is_interval() const { return (storage & interval_tag) != 0; }
+    ByteInterval interval() const {
+        assert(is_interval());
+        return {static_cast<unsigned>((storage >> 1) & (alphabet_size - 1)),
+                static_cast<unsigned>(storage >> last_shift)};
+    }
+    DenseEdgeMask *dense() const {
+        if (!storage || is_interval()) return nullptr;
+        return reinterpret_cast<DenseEdgeMask *>(storage);
+    }
+    ByteMask bits() const {
+        if (const auto *mask = dense()) return mask->bytes;
+        const auto range = interval();
+        return ByteMask::interval(range.first, range.last);
+    }
+    bool overlaps(const EdgeMask &other, ByteMask &common) const {
+        if (is_interval() && other.is_interval()) {
+            const auto a = interval();
+            const auto b = other.interval();
+            const auto first = std::max(a.first, b.first);
+            const auto last = std::min(a.last, b.last);
+            if (first > last) return false;
+            common = ByteMask::interval(first, last);
+            return true;
+        }
+        return (bits().intersection(other.bits(), common) & Overlap) != 0;
+    }
+};
+
+static_assert(alignof(DenseEdgeMask) >= 2);
+
+struct Edge {
+    EdgeMask mask;
     Node *child;
 };
 
