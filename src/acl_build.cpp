@@ -5,6 +5,7 @@
 #include "acl_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <new>
 #include <stdexcept>
@@ -158,6 +159,43 @@ static_assert(max_edge_capacity <= std::numeric_limits<decltype(Node::capacity)>
 
 struct BuildPoolLimit {};
 
+class BuildScratch final : public std::pmr::memory_resource {
+public:
+    BuildScratch(std::byte *tail, std::size_t tail_bytes, std::size_t available)
+        : tail_(tail), tail_bytes_(tail_bytes), cursor_(tail), remaining_(tail_bytes), available_(available) {}
+
+private:
+    void *do_allocate(std::size_t bytes, std::size_t alignment) override {
+        void *candidate = cursor_;
+        if (remaining_ && std::align(alignment, bytes, candidate, remaining_)) {
+            cursor_ = static_cast<std::byte *>(candidate) + bytes;
+            remaining_ -= bytes;
+            return candidate;
+        }
+        if (bytes > available_) throw BuildPoolLimit{};
+        auto *memory = upstream_->allocate(bytes, alignment);
+        available_ -= bytes;
+        return memory;
+    }
+
+    void do_deallocate(void *memory, std::size_t bytes, std::size_t alignment) override {
+        if (reinterpret_cast<uintptr_t>(memory) - reinterpret_cast<uintptr_t>(tail_) < tail_bytes_) return;
+        upstream_->deallocate(memory, bytes, alignment);
+        available_ += bytes;
+    }
+
+    bool do_is_equal(const std::pmr::memory_resource &other) const noexcept override {
+        return this == &other;
+    }
+
+    std::pmr::memory_resource *upstream_ = std::pmr::get_default_resource();
+    std::byte *tail_;
+    std::size_t tail_bytes_;
+    std::byte *cursor_;
+    std::size_t remaining_;
+    std::size_t available_;
+};
+
 class Pool {
     struct alignas(build_pool_alignment) Block {
         Block *next;
@@ -243,6 +281,11 @@ public:
     }
 
     std::size_t available_bytes() const { return available_bytes_; }
+
+    BuildScratch index_scratch() const {
+        // After the final split, the build arena never allocates from this tail again.
+        return BuildScratch(block_->cursor, block_->remaining, available_bytes_);
+    }
 
     bool add_block(std::size_t payload_bytes) {
         if (available_bytes_ < sizeof(Block) || payload_bytes > available_bytes_ - sizeof(Block)) return false;
@@ -539,6 +582,46 @@ BuildRule *sort_rules(BuildRule *head) {
     return sorted;
 }
 
+struct ProbeEvaluation {
+    const std::vector<const uint8_t *> &keys;
+    double score = 0;
+};
+
+const Node *probe_step(const Node &node, uint8_t byte) {
+    if (!node.bytes.test(byte)) return nullptr;
+    for (unsigned i = 0; i < node.edge_count; ++i) {
+        const auto &edge = node.edges[i];
+        if (const auto *mask = edge.mask.dense()) {
+            if (mask->bytes.test(byte)) return edge.child;
+        } else {
+            const auto range = edge.mask.interval();
+            if (byte >= range.first && byte <= range.last) return edge.child;
+        }
+    }
+    throw std::logic_error("ACL probe byte has no covering edge");
+}
+
+double score_tries(const BuildTrie *tries, unsigned count, std::size_t index_bytes,
+                    const std::vector<const uint8_t *> &keys) {
+    if (keys.empty()) return 0;
+    std::size_t reads = 0;
+    for (const auto *key : keys) {
+        for (unsigned i = 0; i < count; ++i) {
+            const auto &trie = tries[i];
+            const auto *offset = trie.offsets.data();
+            const auto *node = probe_step(*trie.root, key[*offset++]);
+            ++reads;
+            while (node && !node->match) {
+                const auto *input = key + *offset++;
+                for (unsigned byte = 0; byte < 4 && node; ++byte) node = probe_step(*node, input[byte]);
+                // The runtime walk reads a whole group even when an early byte misses.
+                reads += 4;
+            }
+        }
+    }
+    return double(reads) / double(keys.size()) + std::log2(double(index_bytes) / sizeof(Transition) + 1.0);
+}
+
 class Builder {
 public:
     Builder(unsigned categories, std::size_t max_build_bytes)
@@ -549,7 +632,8 @@ public:
     std::size_t max_accepted_growth() const { return max_accepted_growth_; }
 
     RuntimeIndex build(BuildRule *rules, unsigned growth, std::size_t max_bytes,
-                       const IndexAllocation &allocation) {
+                       const IndexAllocation &allocation, IndexDeduplication deduplication,
+                       ProbeEvaluation *probe) {
         std::array<BuildTrie, max_tries> tries;
         unsigned count = 0;
         while (rules) {
@@ -579,7 +663,15 @@ public:
             tries[count++] = candidate.trie;
             rules = remaining;
         }
+        if (deduplication == IndexDeduplication::Enabled) {
+            auto scratch = pool_.index_scratch();
+            deduplicate_index_nodes(tries.data(), count, categories_, live_nodes_, scratch);
+        }
         const auto plan = plan_index(tries.data(), count, max_bytes, categories_);
+        if (probe) {
+            probe->score = score_tries(tries.data(), count, plan.bytes, probe->keys);
+            return {};
+        }
 #if defined(__linux__)
         // The compact copy overlaps first with the build pool, then with
         // the index. Require an estimated saving of one slab in either phase.
@@ -1183,7 +1275,8 @@ BuildRule *load_build_rules(std::byte *storage, BuildConfig &config, std::size_t
 template <typename LoadRule>
 RuntimeIndex build_tries(const BuildConfig &initial, std::size_t count, unsigned fields, LoadRule load,
                          unsigned categories, std::size_t max_index_bytes, std::size_t max_build_bytes,
-                         const IndexAllocation &allocation) {
+                         const IndexAllocation &allocation, IndexDeduplication deduplication,
+                         ProbeEvaluation *probe = nullptr) {
     static_assert(std::is_trivially_destructible_v<BuildRule>);
     const auto record_bytes = sizeof(BuildRule) + fields * sizeof(uint32_t);
     if (count > std::numeric_limits<std::size_t>::max() / record_bytes) throw std::bad_alloc();
@@ -1194,7 +1287,7 @@ RuntimeIndex build_tries(const BuildConfig &initial, std::size_t count, unsigned
         try {
             auto *storage = builder.scratch(count * record_bytes);
             auto *head = load_build_rules(storage, config, count, fields, load);
-            return builder.build(head, growth, max_index_bytes, allocation);
+            return builder.build(head, growth, max_index_bytes, allocation, deduplication, probe);
         } catch (const BuildPoolLimit &) {
             if (growth == min_growth) throw std::length_error("ACL build pool exceeds the requested memory limit");
         } catch (const IndexSizeLimit &) {
@@ -1206,11 +1299,10 @@ RuntimeIndex build_tries(const BuildConfig &initial, std::size_t count, unsigned
     }
 }
 
-} // namespace
-
-RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
-                         unsigned categories, std::size_t max_index_bytes, IndexPagePolicy pages,
-                         std::size_t max_build_bytes) {
+RuntimeIndex build_wrapper_index(const Layout &layout, const std::vector<const Rule *> &rules,
+                                  unsigned categories, std::size_t max_index_bytes, IndexPagePolicy pages,
+                                  std::size_t max_build_bytes, IndexDeduplication deduplication,
+                                  ProbeEvaluation *probe = nullptr) {
     if (rules.empty()) return {};
     const auto fields = rules.front()->fields.size();
     const auto load = [&](BuildRule &record, std::size_t i) {
@@ -1219,7 +1311,24 @@ RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &
     };
     return build_tries(wrapper_config(layout, *rules.front()), rules.size(), fields + 2, load,
                        categories, max_index_bytes, max_build_bytes,
-                       {std::pmr::get_default_resource(), pages});
+                       {std::pmr::get_default_resource(), pages}, deduplication, probe);
+}
+
+} // namespace
+
+RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
+                         unsigned categories, std::size_t max_index_bytes, IndexPagePolicy pages,
+                         std::size_t max_build_bytes, IndexDeduplication deduplication) {
+    return build_wrapper_index(layout, rules, categories, max_index_bytes, pages, max_build_bytes, deduplication);
+}
+
+double score_index(const Layout &layout, const std::vector<const Rule *> &rules,
+                   const std::vector<const uint8_t *> &probes, std::size_t max_index_bytes,
+                   std::size_t max_build_bytes, IndexDeduplication deduplication) {
+    ProbeEvaluation evaluation{probes};
+    build_wrapper_index(layout, rules, 1, max_index_bytes, IndexPagePolicy::Default, max_build_bytes,
+                        deduplication, &evaluation);
+    return evaluation.score;
 }
 
 RuntimeIndex build_index(const AclConfig &configuration, NativeRules rules,
@@ -1236,7 +1345,7 @@ RuntimeIndex build_index(const AclConfig &configuration, NativeRules rules,
     };
     return build_tries(config, rules.count, definitions.size(), load,
                        configuration.categories, configuration.max_index_bytes, configuration.max_build_bytes,
-                       {memory, configuration.index_pages, socket_id});
+                       {memory, configuration.index_pages, socket_id}, configuration.deduplication);
 }
 
 } // namespace cppacl::detail

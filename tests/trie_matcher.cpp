@@ -192,15 +192,17 @@ void batch_across_tries() {
     std::array<query_params, 265> queries;
     for (std::size_t i = 0; i < queries.size(); ++i) queries[i] = patterns[i % std::size(patterns)];
     std::array<const acl_rule *, queries.size() + 1> results;
-    for (std::size_t count : {1, 2, 3, 4, 5, 6, 7, 8, 9, 32, 33, 63, 64, 65, 255, 256, 257, 265}) {
-        results.fill(&rules.front());
-        trie.classify(queries.data(), results.data(), count);
-        for (std::size_t i = 0; i < count; ++i) {
-            require((results[i] ? results[i]->id : 0) == expected[i % std::size(expected)],
-                    "batch slots must preserve priority, misses, and result order");
-        }
-        for (std::size_t i = count; i < std::size(results); ++i) {
-            require(results[i] == &rules.front(), "batch must only write the requested results");
+    for (std::size_t batch : {64, 128, 256}) {
+        for (std::size_t count : {1, 2, 3, 4, 5, 6, 7, 8, 9, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 265}) {
+            results.fill(&rules.front());
+            trie.classify(queries.data(), results.data(), count, batch);
+            for (std::size_t i = 0; i < count; ++i) {
+                require((results[i] ? results[i]->id : 0) == expected[i % std::size(expected)],
+                        "batch slots must preserve priority, misses, and result order");
+            }
+            for (std::size_t i = count; i < std::size(results); ++i) {
+                require(results[i] == &rules.front(), "batch must only write the requested results");
+            }
         }
     }
 
@@ -286,6 +288,42 @@ void index_memory_limit() {
     } catch (const std::length_error &) {
         require(trie.match(query) && trie.match(query)->id == rule.id,
                 "failed size-limited build must preserve the previous snapshot");
+    }
+}
+
+void deduplicate_native_index() {
+    using Type = cppacl::FieldType;
+    using Rule = cppacl::AclRuleFor<2>;
+    cppacl::AclConfig config{{{Type::Bitmask, 1, 0, 0, 0}, {Type::Mask, 4, 1, 1, 1}}, 4};
+    const Rule rules[]{
+        {17, 5, 10, {{{6, 255}, {42, 32}}}},
+        {17, 5, 10, {{{17, 255}, {42, 32}}}},
+        {17, 5, 30, {{{9, 255}, {42, 32}}}},
+        {99, 3, 20, {{{0, 0}, {42, 32}}}},
+    };
+    cppacl::AclContext acl(std::size(rules), 2);
+    acl.add_rules(rules, std::size(rules));
+    acl.build(config);
+    const auto original_bytes = acl.index_bytes();
+    config.deduplication = cppacl::IndexDeduplication::Enabled;
+    acl.build(config);
+    require(acl.index_bytes() < original_bytes, "equivalent subtrees must share index entries");
+
+    config.max_index_bytes = acl.index_bytes();
+    config.max_build_bytes = 8192;
+    acl.build(config);
+    const uint8_t bytes[][5]{{6, 0, 0, 0, 42}, {17, 0, 0, 0, 42}, {9, 0, 0, 0, 42},
+                             {9, 0, 0, 0, 41}};
+    const std::array<uint32_t, 16> expected{99, 99, 17, 0, 99, 99, 17, 0, 17, 99, 17, 0, 0, 0, 0, 0};
+    std::array<const uint8_t *, 32> keys;
+    for (std::size_t i = 0; i < keys.size(); ++i) keys[i] = bytes[i % std::size(bytes)];
+    for (auto algorithm : {cppacl::AclAlgorithm::Scalar, cppacl::AclAlgorithm::Automatic}) {
+        std::array<uint32_t, keys.size() * 4> results{};
+        acl.classify(keys.data(), results.data(), keys.size(), 4, algorithm);
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            require(results[i] == expected[i % expected.size()],
+                    "equivalent transitions must preserve category priorities and misses");
+        }
     }
 }
 
@@ -818,6 +856,7 @@ int main() {
         overlapping_protocol_edges();
         batch_across_tries();
         index_memory_limit();
+        deduplicate_native_index();
         build_pool_memory_limit();
         field_order_semantics();
         native_schedule_ranges();

@@ -271,7 +271,6 @@ struct RuntimeIndex {
 
     void classify(const uint8_t *const *keys, uint32_t *results,
                   std::size_t count, unsigned categories, VectorClassifier vector_classifier) const;
-    double cost(const std::vector<const uint8_t *> &keys) const;
 };
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -312,9 +311,14 @@ struct IndexPlan {
 IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes, unsigned categories);
 RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexPlan &plan,
                             const IndexAllocation &allocation);
+void deduplicate_index_nodes(BuildTrie *tries, unsigned count, unsigned categories, std::size_t nodes,
+                              std::pmr::memory_resource &scratch);
 RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,
                          unsigned categories, std::size_t max_index_bytes, IndexPagePolicy pages,
-                         std::size_t max_build_bytes);
+                         std::size_t max_build_bytes, IndexDeduplication deduplication);
+double score_index(const Layout &layout, const std::vector<const Rule *> &rules,
+                   const std::vector<const uint8_t *> &probes, std::size_t max_index_bytes,
+                   std::size_t max_build_bytes, IndexDeduplication deduplication);
 
 RuntimeIndex build_index(const AclConfig &config, NativeRules rules,
                          std::pmr::memory_resource *memory, int socket_id);

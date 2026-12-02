@@ -32,6 +32,8 @@ CTest 覆盖接口回归、冒烟数据、DPDK 原始 IPv4 样例、13 组完整
 
 选项写在规则和 trace 文件路径之前，省略最后的轮数时默认计时 5 轮。程序在计时前选序，再把顺序传入两个入口。可用 `--order=src-ip,dst-ip,src-port,dst-port` 跳过自动选序。原生入口按指定顺序安排输入组，并在首个端口出现的位置用线序一次读取两个端口。IPv4 适配器按传入顺序构建。
 
+`--deduplicate-nodes` 为选序器和两个构建入口启用等价节点复用。`--ipv4-batch=128` 和 `--ipv4-batch=256` 调整 IPv4 适配器每次打包的条数。默认打包 64 条。`--burst` 控制基准提交给分类器的请求条数。
+
 DPDK v25.11 原始样例由 `ctest --test-dir build -R '^dpdk_acl_ipv4_fixture$' --output-on-failure` 单独执行，逐包校验 5 条报文。[样例格式与直接运行命令](benchmarks/dpdk/SOURCE.md)
 
 `--max-index-bytes` 将同一索引预算传给选序器和两个构建入口。`--max-build-bytes` 为每次构建尝试设置独立的构建池预算，默认 0 表示不限。下面使用 16 MiB 索引预算和 64 MiB 构建池预算。命令中的 CPU 编号可按进程允许的 CPU 调整。

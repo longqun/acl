@@ -10,6 +10,11 @@ enum class IndexPagePolicy : uint8_t {
     PreferHugePages,
 };
 
+enum class IndexDeduplication : uint8_t {
+    Disabled,
+    Enabled,
+};
+
 } // namespace cppacl
 
 #endif

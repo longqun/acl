@@ -5,7 +5,6 @@
 #include "acl_vector_match.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <type_traits>
 
@@ -37,8 +36,7 @@ Transition step(const Transition *table, Transition current, uint8_t input) {
     return table[address];
 }
 
-Transition walk_trie(const Transition *table, const RuntimeIndex::Trie &trie,
-                     const uint8_t *key, std::size_t *reads = nullptr) {
+Transition walk_trie(const Transition *table, const RuntimeIndex::Trie &trie, const uint8_t *key) {
     auto current = table[trie.root + key[trie.offsets[0]]];
     auto *offset = trie.offsets + 1;
     while (!is_match(current)) {
@@ -48,7 +46,6 @@ Transition walk_trie(const Transition *table, const RuntimeIndex::Trie &trie,
             word >>= 8;
         }
     }
-    if (reads) *reads += 1 + 4 * (offset - trie.offsets - 1);
     return current;
 }
 
@@ -214,17 +211,6 @@ void RuntimeIndex::classify(const uint8_t *const *keys, uint32_t *results,
     }
     if (matches.compact) classify_scalar(*this, matches.single(), keys, results, count, categories);
     else classify_scalar(*this, matches.full(), keys, results, count, categories);
-}
-
-double RuntimeIndex::cost(const std::vector<const uint8_t *> &keys) const {
-    if (!trie_count || keys.empty()) return 0;
-    std::size_t reads = 0;
-    for (const auto *key : keys) {
-        for (std::size_t i = 0; i < trie_count; ++i) {
-            walk_trie(transitions, tries[i], key, &reads);
-        }
-    }
-    return double(reads) / double(keys.size()) + std::log2(double(bytes) / sizeof(Transition) + 1.0);
 }
 
 } // namespace cppacl::detail

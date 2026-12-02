@@ -387,6 +387,8 @@ int main(int argc, char **argv) {
         std::optional<cppacl::FieldOrder> order;
         std::size_t max_index_bytes = 0;
         std::size_t max_build_bytes = 0;
+        auto deduplication = cppacl::IndexDeduplication::Disabled;
+        std::size_t ipv4_batch = 64;
         auto index_pages = cppacl::IndexPagePolicy::Default;
         std::optional<unsigned> burst_size;
         auto algorithm = cppacl::AclAlgorithm::Automatic;
@@ -400,10 +402,13 @@ int main(int argc, char **argv) {
             constexpr std::string_view algorithm_option = "--native-algorithm=";
             constexpr std::string_view cpus_option = "--cpus=";
             constexpr std::string_view burst_option = "--burst=";
+            constexpr std::string_view ipv4_batch_option = "--ipv4-batch=";
             if (argument == "--dpdk-ipv4") {
                 dpdk_ipv4 = true;
             } else if (argument == "--index-huge-pages") {
                 index_pages = cppacl::IndexPagePolicy::PreferHugePages;
+            } else if (argument == "--deduplicate-nodes") {
+                deduplication = cppacl::IndexDeduplication::Enabled;
             } else if (argument.substr(0, order_option.size()) == order_option) {
                 order = parse_order(argument.substr(order_option.size()));
             } else if (argument.substr(0, index_budget_option.size()) == index_budget_option) {
@@ -433,13 +438,18 @@ int main(int argc, char **argv) {
             } else if (argument.substr(0, burst_option.size()) == burst_option) {
                 burst_size = number<unsigned>(argument.substr(burst_option.size()), UINT32_MAX);
                 if (*burst_size == 0) throw std::runtime_error("--burst must be positive");
+            } else if (argument.substr(0, ipv4_batch_option.size()) == ipv4_batch_option) {
+                ipv4_batch = number<unsigned>(argument.substr(ipv4_batch_option.size()), 256);
+                if (ipv4_batch != 64 && ipv4_batch != 128 && ipv4_batch != 256) {
+                    throw std::runtime_error("--ipv4-batch must be 64, 128 or 256");
+                }
             } else {
                 break;
             }
         }
         if (argc != first + 2 && argc != first + 3) {
             std::cerr << "Usage: benchmark_classbench [--dpdk-ipv4] [--order=FIELDS] [--max-index-bytes=BYTES]"
-                         " [--max-build-bytes=BYTES]"
+                         " [--max-build-bytes=BYTES] [--deduplicate-nodes] [--ipv4-batch=64|128|256]"
                          " [--index-huge-pages] [--native-algorithm=ALGORITHM] [--cpus=LIST] [--burst=N] RULES TRACE [REPEATS]\n";
             return 2;
         }
@@ -469,12 +479,19 @@ int main(int argc, char **argv) {
 
         cppacl::TrieMatcher trie;
         const auto field_order = order ? *order : cppacl::choose_field_order(rules.data(), rules.size(),
-                                                                            max_index_bytes, max_build_bytes);
+                                                                            max_index_bytes, max_build_bytes,
+                                                                            deduplication);
         const auto start = Clock::now();
-        trie.build(rules.data(), rules.size(), field_order, max_index_bytes, index_pages, max_build_bytes);
+        if (deduplication == cppacl::IndexDeduplication::Enabled) {
+            trie.build(rules.data(), rules.size(), field_order, max_index_bytes, index_pages, max_build_bytes,
+                       deduplication);
+        } else {
+            trie.build(rules.data(), rules.size(), field_order, max_index_bytes, index_pages, max_build_bytes);
+        }
         const double build_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         const auto classify_batch = [&](std::size_t first, const acl_rule **results, std::size_t count) {
-            trie.classify(trace.queries.data() + first, results, count);
+            if (ipv4_batch == 64) trie.classify(trace.queries.data() + first, results, count);
+            else trie.classify(trace.queries.data() + first, results, count, ipv4_batch);
         };
         if (cpus.empty()) {
             run<const acl_rule *>("trie_single", trace, repeats, build_ms, [&](const acl_rule **results) {
@@ -492,6 +509,7 @@ int main(int argc, char **argv) {
         config.max_index_bytes = max_index_bytes;
         config.max_build_bytes = max_build_bytes;
         config.index_pages = index_pages;
+        config.deduplication = deduplication;
         cppacl::AclContext native(native_rules.size(), 5);
         const auto native_start = Clock::now();
         native.add_rules(native_rules.data(), native_rules.size());

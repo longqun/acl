@@ -63,6 +63,7 @@ struct AclConfig {
     IndexPagePolicy index_pages = IndexPagePolicy::Default;
     // Per-attempt build pool budget. Zero leaves the pool unlimited.
     std::size_t max_build_bytes = 0;
+    IndexDeduplication deduplication = IndexDeduplication::Disabled;
 };
 
 class AclContext {

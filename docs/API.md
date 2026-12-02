@@ -115,6 +115,8 @@ int main() {
 
 `AclConfig::max_build_bytes`、`TrieMatcher::build()` 的第六个参数和 `choose_field_order()` 的第四个参数为每次尝试设置独立的构建池预算，默认为 0，表示不限。预算按构建池向分配器请求的块大小累计，包含块头以及压紧时同时存在的两个池。输入规则、调用方缓冲区、运行时索引和分配器的页对齐开销在池外计量。指定索引预算时，构建池超限会触发更低阈值的分裂重试。仍无法完成时抛出 `std::length_error`。自动选序将构建池预算应用于采样和全量候选，预算可能改变候选的可行性和最终选序。
 
+`AclConfig::deduplication`、`TrieMatcher::build()` 的第七个参数和 `choose_field_order()` 的第五个参数接受 `IndexDeduplication::Enabled`。使用 IPv4 自动选序时，将相同的策略传给选序和构建。索引预算按去重后的大小计算，构建预算覆盖去重字典的额外分配。
+
 在 Linux 上，`AclContext(max_rules, rule_fields, socket_id)` 可指定用于内部上下文、规则和索引的 NUMA 节点。`acl_socket_any` 使用默认分配。也可传入自定义 `std::pmr::memory_resource`，其生命周期须覆盖上下文。通过 `AclConfig::index_pages` 或 `TrieMatcher::build()` 的第五个参数传入 `IndexPagePolicy::PreferHugePages`，可为大型索引申请 Linux 透明大页。小索引或映射失败时使用常规分配，独立映射也应用显式指定的 NUMA 策略。[大页基准](../BENCHMARK_GUIDE.md#测试索引大页)
 
-`TrieMatcher::match()` 使用标量查询，`classify()` 每次最多打包 64 条再自动分派。`AclContext::classify()` 可通过 `AclAlgorithm` 指定算法。`Avx512Idle` 和 `Avx512X16Idle` 可显式启用无掩码的转移表 gather，分别对应常规 AVX-512 和固定 X16 批量分派。`Avx512X32Pair` 在 X32 单类别路径每轮归并两组结果。`Avx512X32FirstGather` 允许 X32 用一次向量 gather 读取各报文的首字段。选择该算法时，每个键从首字段偏移起必须有连续 4 字节可读，包括首字段立即未命中的键。`Avx512Refill`、`Avx2Refill` 和 `SseRefill` 是相应入口的别名。请求的指令集不可用或批次小于 4 条时使用标量。各向量路径均支持 1、4、8、12 和 16 个类别。[批量分派](../ARCHITECTURE.md#批量分派)
+`TrieMatcher::match()` 使用标量查询，`classify()` 默认每次最多打包 64 条再自动分派。第四个参数可显式指定 64、128 或 256 条。`AclContext::classify()` 可通过 `AclAlgorithm` 指定算法。`Avx512Idle` 和 `Avx512X16Idle` 可显式启用无掩码的转移表 gather，分别对应常规 AVX-512 和固定 X16 批量分派。`Avx512X32Pair` 在 X32 单类别路径每轮归并两组结果。`Avx512X32FirstGather` 允许 X32 用一次向量 gather 读取各报文的首字段。选择该算法时，每个键从首字段偏移起必须有连续 4 字节可读，包括首字段立即未命中的键。`Avx512Refill`、`Avx2Refill` 和 `SseRefill` 是相应入口的别名。请求的指令集不可用或批次小于 4 条时使用标量。各向量路径均支持 1、4、8、12 和 16 个类别。[批量分派](../ARCHITECTURE.md#批量分派)

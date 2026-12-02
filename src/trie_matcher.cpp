@@ -185,13 +185,18 @@ struct Input {
         }
     }
 
-    detail::RuntimeIndex build(const FieldOrder &order, const std::vector<uint32_t> &indices,
-                               std::size_t max_index_bytes, std::size_t max_build_bytes,
-                               IndexPagePolicy pages = IndexPagePolicy::Default) const {
+    std::vector<const detail::Rule *> select(const std::vector<uint32_t> &indices) const {
         std::vector<const detail::Rule *> selected;
         selected.reserve(indices.size());
         for (auto i : indices) selected.push_back(&rules[i]);
-        return detail::build_index(make_layout(order), selected, 1, max_index_bytes, pages, max_build_bytes);
+        return selected;
+    }
+
+    double score(const FieldOrder &order, const std::vector<uint32_t> &indices,
+                 const std::vector<const uint8_t *> &probes, std::size_t max_index_bytes,
+                 std::size_t max_build_bytes, IndexDeduplication deduplication) const {
+        return detail::score_index(make_layout(order), select(indices), probes, max_index_bytes,
+                                   max_build_bytes, deduplication);
     }
 };
 
@@ -208,6 +213,11 @@ FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::siz
 
 FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::size_t max_index_bytes,
                              std::size_t max_build_bytes) {
+    return choose_field_order(rules, count, max_index_bytes, max_build_bytes, IndexDeduplication::Disabled);
+}
+
+FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::size_t max_index_bytes,
+                             std::size_t max_build_bytes, IndexDeduplication deduplication) {
     validate_rules(rules, count);
     const Input input(rules, count);
     constexpr unsigned sample_limit = 256;
@@ -235,7 +245,9 @@ FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::siz
     };
     if (end - groups.begin() <= 1) {
         const auto order = expand();
-        if (max_index_bytes || max_build_bytes) input.build(order, input.active, max_index_bytes, max_build_bytes);
+        if (max_index_bytes || max_build_bytes) {
+            input.score(order, input.active, {}, max_index_bytes, max_build_bytes, deduplication);
+        }
         return order;
     }
     auto sample = input.active;
@@ -271,8 +283,8 @@ FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::siz
     do {
         const auto trial = expand();
         try {
-            const auto index = input.build(trial, sample, full_sample ? max_index_bytes : 0, max_build_bytes);
-            const auto cost = index.cost(pointers);
+            const auto cost = input.score(trial, sample, pointers, full_sample ? max_index_bytes : 0,
+                                          max_build_bytes, deduplication);
             if (full_sample) consider(trial, cost);
             else candidates.push_back({trial, cost});
         } catch (const std::length_error &) {
@@ -292,8 +304,8 @@ FieldOrder choose_field_order(const acl_rule *rules, std::size_t count, std::siz
             if (leading[lead]) continue;
         }
         try {
-            const auto index = input.build(candidate.order, input.active, max_index_bytes, max_build_bytes);
-            const auto cost = index.cost(pointers);
+            const auto cost = input.score(candidate.order, input.active, pointers, max_index_bytes,
+                                          max_build_bytes, deduplication);
             consider(candidate.order, cost);
             leading[lead] = true;
             ++evaluated;
@@ -328,13 +340,20 @@ void TrieMatcher::build(const acl_rule *rules, std::size_t count, const FieldOrd
 
 void TrieMatcher::build(const acl_rule *rules, std::size_t count, const FieldOrder &order,
                         std::size_t max_index_bytes, IndexPagePolicy pages, std::size_t max_build_bytes) {
+    build(rules, count, order, max_index_bytes, pages, max_build_bytes, IndexDeduplication::Disabled);
+}
+
+void TrieMatcher::build(const acl_rule *rules, std::size_t count, const FieldOrder &order,
+                        std::size_t max_index_bytes, IndexPagePolicy pages, std::size_t max_build_bytes,
+                        IndexDeduplication deduplication) {
     validate_rules(rules, count);
     auto next = std::make_unique<Snapshot>();
     if (count) next->rules.assign(rules, rules + count);
 
     const Input input(next->rules.data(), next->rules.size());
     next->order = order;
-    next->index = input.build(order, input.active, max_index_bytes, max_build_bytes, pages);
+    next->index = detail::build_index(make_layout(order), input.select(input.active), 1,
+                                     max_index_bytes, pages, max_build_bytes, deduplication);
     next->reverse_ports = reversed_ports(next->order);
     snapshot_ = std::move(next);
 }
@@ -348,19 +367,18 @@ const acl_rule *TrieMatcher::match(const query_params &query) const {
     return result ? &snapshot_->rules[result - 1] : nullptr;
 }
 
-void TrieMatcher::classify(const query_params *queries, const acl_rule **results,
-                           std::size_t count) const {
+template <std::size_t Batch>
+void TrieMatcher::classify_batches(const query_params *queries, const acl_rule **results, std::size_t count) const {
     if (!count) return;
     if (!trie_count()) {
         std::fill_n(results, count, nullptr);
         return;
     }
-    constexpr std::size_t batch_size = 64;
-    WireKey keys[batch_size];
-    const uint8_t *data[batch_size];
-    uint32_t matches[batch_size];
+    WireKey keys[Batch];
+    const uint8_t *data[Batch];
+    uint32_t matches[Batch];
     for (std::size_t first = 0; first < count;) {
-        const auto batch = std::min(batch_size, count - first);
+        const auto batch = std::min(Batch, count - first);
         for (std::size_t i = 0; i < batch; ++i) {
             keys[i] = pack(queries[first + i], snapshot_->reverse_ports);
             data[i] = keys[i].data();
@@ -371,6 +389,20 @@ void TrieMatcher::classify(const query_params *queries, const acl_rule **results
             results[first + i] = result ? &snapshot_->rules[result - 1] : nullptr;
         }
         first += batch;
+    }
+}
+
+void TrieMatcher::classify(const query_params *queries, const acl_rule **results, std::size_t count) const {
+    classify_batches<64>(queries, results, count);
+}
+
+void TrieMatcher::classify(const query_params *queries, const acl_rule **results,
+                           std::size_t count, std::size_t batch_size) const {
+    switch (batch_size) {
+        case 64: classify(queries, results, count); return;
+        case 128: classify_batches<128>(queries, results, count); return;
+        case 256: classify_batches<256>(queries, results, count); return;
+        default: throw std::invalid_argument("IPv4 batch size must be 64, 128 or 256");
     }
 }
 
