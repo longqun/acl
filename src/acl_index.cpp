@@ -289,8 +289,7 @@ RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexP
     RuntimeIndex index;
     index.bytes = plan.bytes;
     index.trie_count = count;
-    index.memory = allocate_index_memory(index.bytes, allocation);
-    std::memset(index.memory.get(), 0, index.bytes);
+    index.memory = allocate_zeroed_index_memory(index.bytes, allocation);
     auto *offsets = reinterpret_cast<uint32_t *>(index.memory.get());
     auto *table = reinterpret_cast<Transition *>(index.memory.get() + transition_table_offset);
     const auto match_offset = transition_table_offset + plan.match_index * sizeof(Transition);

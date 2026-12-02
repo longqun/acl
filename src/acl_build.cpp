@@ -702,17 +702,17 @@ private:
     Node *merge(Node *a, Node *b, bool root = false) {
         assert(a != b);
         if (a->match) return merge_leaf(a, b);
-        auto *node = root ? a : copy_node(a);
+        auto *node = a;
+        bool writable = root;
         ByteMask overlap;
-        const auto intersection = node->bytes.intersection(b->bytes, overlap);
-        const auto original = node->edge_count;
+        const auto intersection = a->bytes.intersection(b->bytes, overlap);
+        const auto original = a->edge_count;
         unsigned retained_a = original;
-        bool uses_b = false;
 
         if (intersection & Overlap) {
             const auto original_b = b->edge_count;
             const auto min_add_b = std::exchange(b->min_add, original_b);
-            const auto min_add_c = std::exchange(node->min_add, original);
+            const auto min_add_c = root ? std::exchange(a->min_add, original) : 0;
             for (unsigned i = 0; i < original; ++i) {
                 auto *source = node->edges[i].child;
                 if (!source) {
@@ -727,7 +727,13 @@ private:
 
                     auto *child = merge(source, other.child);
                     if (child == source) continue;
-                    uses_b = true;
+                    // A dominated rule can leave every child unchanged. Copy the
+                    // shared parent only when a child actually needs replacing.
+                    if (!writable) {
+                        node = copy_node(a);
+                        node->min_add = original;
+                        writable = true;
+                    }
                     retained_a += child != other.child;
                     add_edge(node, common, child);
 
@@ -743,23 +749,28 @@ private:
                     set_mask(updated.mask, remainder);
                 }
             }
-            node->min_add = min_add_c;
-            compact(node);
+            if (writable) {
+                node->min_add = min_add_c;
+                compact(node);
+            }
             b->min_add = min_add_b;
             compact(b);
         }
 
         if (intersection & RightOutside) {
-            uses_b = true;
+            if (!writable) {
+                node = copy_node(a);
+                writable = true;
+            }
             for (unsigned j = 0; j < b->edge_count; ++j) {
                 const auto &other = b->edges[j];
                 auto remainder = other.mask.bits();
                 if (remainder.remove(overlap)) add_edge(node, remainder, other.child);
             }
         }
-        if (!root && (!uses_b || retained_a == 0)) {
+        if (!root && writable && retained_a == 0) {
             free_node(node);
-            node = uses_b ? b : a;
+            return b;
         }
         if (root) free_node(b);
         return node;
