@@ -249,6 +249,7 @@ void batch_across_tries() {
         }
         std::vector<uint32_t> actual(scalar.size() + 1);
         for (const auto algorithm : {Algorithm::Automatic, Algorithm::Avx512, Algorithm::Avx512X16,
+                                     Algorithm::Avx512Idle, Algorithm::Avx512X16Idle,
                                      Algorithm::Avx512Refill, Algorithm::Avx2, Algorithm::Avx2Refill,
                                      Algorithm::Sse, Algorithm::SseRefill}) {
             for (const unsigned count : {3, 4, 7, 8, 12, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 255, 256, 257, 265}) {
@@ -540,6 +541,57 @@ void native_wide_range() {
     require(match == 7, "pruned 64-bit group also covers the highest input");
 }
 
+void native_wide_prefix() {
+    using Type = cppacl::FieldType;
+    const cppacl::FieldDef protocol{Type::Bitmask, 1, 0, 0, 0};
+    const cppacl::FieldDef prefix{Type::Mask, 8, 1, 1, 1};
+    const cppacl::AclConfig wide_config{{protocol, prefix, {Type::Mask, 4, 2, 2, 9}}};
+    const cppacl::AclConfig split_config{{protocol, {Type::Mask, 4, 1, 1, 1},
+                                        {Type::Mask, 4, 2, 2, 5}, {Type::Mask, 4, 3, 3, 9}}};
+    constexpr uint64_t address = 0xabcdef0198765432ULL;
+    std::array<cppacl::AclRuleFor<3>, 3> rules{{
+        {11, 1, 10, {{{6, 255}, {address, 32}, {1, 32}}}},
+        {33, 2, 20, {{{6, 255}, {address, 33}, {1, 32}}}},
+        {44, 2, 30, {{{6, 255}, {address, 64}, {1, 32}}}},
+    }};
+    const cppacl::AclRuleFor<4> split_rule{11, 1, 10, {{{6, 255}, {address >> 32, 32}, {0, 0}, {1, 32}}}};
+    cppacl::AclContext wide(rules.size(), 3);
+    cppacl::AclContext split(1, 4);
+    wide.add_rules(rules.data(), rules.size());
+    split.add_rules(&split_rule, 1);
+    wide.build(wide_config);
+    split.build(split_config);
+    require(wide.index_bytes() == split.index_bytes(), "a wildcard prefix suffix must prune like an explicit group");
+
+    const uint8_t exact[]{6, 0xab, 0xcd, 0xef, 1, 0x98, 0x76, 0x54, 0x32, 0, 0, 0, 1};
+    const uint8_t longer[]{6, 0xab, 0xcd, 0xef, 1, 0x80, 0, 0, 0, 0, 0, 0, 1};
+    const uint8_t shorter[]{6, 0xab, 0xcd, 0xef, 1, 0x7f, 255, 255, 255, 0, 0, 0, 1};
+    const uint8_t wrong_group[]{6, 0xab, 0xcd, 0xef, 1, 0x98, 0x76, 0x54, 0x32, 0, 0, 0, 2};
+    const uint8_t wrong_prefix[]{6, 0xab, 0xcd, 0xef, 2};
+    const uint8_t *keys[]{exact, longer, shorter, wrong_group, wrong_prefix};
+    std::array<uint32_t, std::size(keys)> results{};
+    wide.classify(keys, results.data(), results.size());
+    require(results == std::array<uint32_t, 5>{11, 11, 11, 0, 0},
+            "a pruned suffix must preserve offsets for following groups");
+
+    wide.reset_rules();
+    for (auto &rule : rules) rule.category_mask = 1;
+    wide.add_rules(rules.data(), rules.size());
+    wide.build(wide_config);
+    wide.classify(keys, results.data(), results.size());
+    require(results == std::array<uint32_t, 5>{44, 33, 11, 0, 0},
+            "longer prefixes must keep the suffix and respect priority");
+
+    const cppacl::AclRuleFor<2> short_rule{11, 1, 10, {{{6, 255}, {address, 32}}}};
+    cppacl::AclContext short_key(1, 2);
+    short_key.add_rules(&short_rule, 1);
+    short_key.build({{protocol, prefix}});
+    const uint8_t high_word[]{6, 0xab, 0xcd, 0xef, 1};
+    const uint8_t *data = high_word;
+    short_key.classify(&data, results.data(), 1);
+    require(results[0] == 11, "a pruned final suffix must never be read");
+}
+
 void native_vector_batches() {
     using Algorithm = cppacl::AclAlgorithm;
     using Type = cppacl::FieldType;
@@ -560,6 +612,7 @@ void native_vector_batches() {
     }
     for (const auto algorithm : {Algorithm::Scalar, Algorithm::Sse, Algorithm::SseRefill, Algorithm::Avx2,
                                  Algorithm::Avx2Refill, Algorithm::Avx512X16, Algorithm::Avx512,
+                                 Algorithm::Avx512Idle, Algorithm::Avx512X16Idle,
                                  Algorithm::Avx512Refill, Algorithm::Automatic, static_cast<Algorithm>(UINT8_MAX)}) {
         for (const unsigned count : {3, 4, 7, 8, 15, 16, 17, 24, 31, 32, 33, 47, 64, 255, 256, 257, 549}) {
             std::array<uint32_t, 550> results;
@@ -603,7 +656,7 @@ void native_refill_offsets() {
     }
 
     // A miss in the first group restarts its slot at offset 9 while another slot reads offset 1.
-    for (auto algorithm : {Algorithm::Avx512X16, Algorithm::Avx512}) {
+    for (auto algorithm : {Algorithm::Avx512X16, Algorithm::Avx512, Algorithm::Avx512X16Idle, Algorithm::Avx512Idle}) {
         for (unsigned count : {16, 17, 32, 33, 63, 64, 65, 255, 256, 257, 265}) {
             std::array<uint32_t, keys.size() + 1> actual;
             actual.fill(UINT32_MAX);
@@ -725,6 +778,7 @@ int main() {
         native_schedule_ranges();
         native_scalar_categories();
         native_wide_range();
+        native_wide_prefix();
         native_vector_batches();
         native_refill_offsets();
         compact_native_rules_and_wire_offsets();

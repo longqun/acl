@@ -19,6 +19,8 @@
 
 通用接口把内部上下文和规则记录放在同一块对齐内存中。规则区接在上下文头后，按固定的记录宽度批量复制规则。构建器只加载与已配置类别相交的规则，把规则描述和通配度放进同一块构建池内存。每棵 Trie 先统计各字段的通配度分布和尾部通配深度，再压紧字段列表，保留首字段和受约束的输入组。随后从第二字段开始比较通配度，以稳定的链表归并排序将通配度较高的规则排在前面。同通配度的规则保留逆序加入链表的顺序。每条规则从首字段开始，逐字段把 mini-Trie 接到上一个末端。范围和掩码直接生成 32 位字组成的 bitmap。[DPDK 上下文](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/rte_acl.c#L390-L425) · [DPDK 构建](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_bld.c)
 
+对 8 字节 `Mask` 字段，裁剪还能按 Trie 省掉全通配的低 4 字节。当该 Trie 中最长前缀至多为 32 位，mini-Trie 只生成规则值的高 32 位，偏移表只记录高 4 字节的偏移。[DPDK 宽字段布局](https://doc.dpdk.org/guides-25.11/prog_guide/packet_classif_access_ctrl.html#rule-definition)
+
 根节点原地合并，合并完成后回收右侧临时根。下层合并先复制已有边，再将交集对应的边重新指向合并结果。指向节点的边控制它的引用计数。同目标边在全部现有边中查找并合并 bitmap。交集处理后，先裁掉两侧边数组的尾部空槽，再从各自的 `min_add` 压紧。完全被一侧覆盖时复用该侧的节点。节点回收时释放子节点引用、匹配记录和边数组，再接入空闲链表。构建内存池从至少 8 MiB 的清零块分配节点、边数组和匹配记录，从空闲链表取出的对象会重新清零。边数组在 32 个槽以内按实际需要分配，超过 32 个槽后向上取整到 32 的倍数，并按容量复用。
 
 构建期的边将连续字节区间的端点直接存入槽内。离散位图从构建池分配，节点复制时共享，修改时按引用计数复用或复制。索引生成直接填充连续区间，离散位图按置位展开。
@@ -51,6 +53,7 @@ x86-64 向量路径由 GCC 或 Clang 构建。进程首次选择向量内核时�
 | --- | --- |
 | `Avx512` | 以 256 条分块。完整块用 32 路。最后一块至少 32 条用 32 路，16–31 条用 16 路 |
 | `Avx512X16` | 以 256 条分块。完整块以及至少 16 条的最后一块用 16 路 |
+| `Avx512Idle` / `Avx512X16Idle` | 分别沿用 `Avx512` / `Avx512X16` 的批量宽度，使用无掩码的转移表 gather |
 | `Avx2` | 至少 16 条用 16 路 AVX2，较小批次转入 SSE4.1 分派 |
 | `Sse` | 至少 8 条用 8 路，4–7 条用 4 路，小于 4 条用标量 |
 | `Scalar` | 标量双槽位 |
@@ -61,6 +64,8 @@ AVX-512 的最后一块小于 16 条时使用 SSE4.1 分派，SSE4.1 不可用�
 
 x86 批量查询用向量计算 DFA 和 QRANGE 的转移地址，在首字节及后续每个四字节输入组末尾检查 `MATCH`。组内提前未命中会停留在保留的未命中转移区。AVX-512 每次遍历一棵 Trie，写回整块的 MATCH 下标，最后批量归并优先级。单类别尾部用掩码读写结果。[DPDK 算法选择](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/rte_acl.c#L235-L310) · [DPDK 批次分派](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512.c#L112-L163)
 
-32 路和 16 路 AVX-512 都交错推进两组向量。内核用掩码把 MATCH 索引写回原报文位置，补入待查报文指针，并限制转移表读取到活跃槽位。同组槽位齐步推进时广播同一个偏移。槽位进度不一致时，按各自游标加载 32 位偏移，再用带掩码的置换将它们填入 64 位槽位的低半部并清零高半部。X16 用 128 位向量每次归并四个类别。X32 查 4 或 8 类时同样每次归并四个类别，查 12 或 16 类时用 512 位向量。比较优先级得到的掩码同时选择结果和优先级。 [DPDK 偏移计算](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L134-L173) · [DPDK 向量补槽](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L183-L303) · [DPDK X16 归并](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512x8.h#L203-L235) · [DPDK X32 归并](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512x16.h#L290-L320)
+32 路和 16 路 AVX-512 都交错推进两组向量。内核用掩码把 MATCH 索引写回原报文位置，补入待查报文指针。同组槽位齐步推进时广播同一个偏移。槽位进度不一致时，按各自游标加载 32 位偏移，再用带掩码的置换将它们填入 64 位槽位的低半部并清零高半部。X16 用 128 位向量每次归并四个类别。X32 查 4 或 8 类时同样每次归并四个类别，查 12 或 16 类时用 512 位向量。比较优先级得到的掩码同时选择结果和优先级。 [DPDK 偏移计算](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L134-L173) · [DPDK 向量补槽](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L183-L303) · [DPDK X16 归并](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512x8.h#L203-L235) · [DPDK X32 归并](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512x16.h#L290-L320)
+
+默认 AVX-512 入口只为活跃槽读取转移表。显式选择 `Avx512Idle` 或 `Avx512X16Idle` 时，空闲槽从保留的自循环转移读取，四字节主循环可以执行全槽 gather。报文读取和结果写入仍按活跃槽位掩码执行。[DPDK 全槽转移](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L73-L93) · [DPDK 空闲转移](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L230-L255)
 
 AVX2 和 SSE4.1 的每个槽位负责一次报文与 Trie 的查找。QRANGE 地址计算用 `psignb` 将边界比较结果转成 0 或 1，再用乘加指令求出转移偏移。在完成时，内核将当前 Trie 的匹配值归并到该报文的完成记录，再为槽位启动下一次查找。多类别归并按四个类别一组比较优先级。完成记录在该报文的全部 Trie 都处理完后可复用。 [DPDK 转移地址计算](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_vect.h#L62-L75) · [DPDK 补槽和完成记录](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run.h#L127-L169)

@@ -19,7 +19,8 @@ constexpr int32_t acl_max_priority = (1 << 29) - 1;
 
 enum class FieldType : uint8_t { Mask, Range, Bitmask };
 enum class AclAlgorithm : uint8_t {
-    Automatic, Scalar, Avx2, Avx512, Sse, Avx512X16, Avx512Refill, Avx2Refill, SseRefill
+    Automatic, Scalar, Avx2, Avx512, Sse, Avx512X16, Avx512Refill, Avx2Refill, SseRefill,
+    Avx512Idle, Avx512X16Idle
 };
 
 struct FieldDef {

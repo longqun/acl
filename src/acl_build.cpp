@@ -343,6 +343,12 @@ Node *copy_for_index(Node &node, Pool &compact) {
 struct BuildConfig {
     std::array<FieldDef, acl_max_fields> fields{};
     unsigned count = 0;
+    uint64_t pruned_prefix_suffixes = 0;
+
+    bool has_pruned_prefix_suffix(const FieldDef &field) const {
+        return field.size == 8 && field.type == FieldType::Mask &&
+               (pruned_prefix_suffixes & (uint64_t{1} << field.field_index));
+    }
 };
 
 struct BuildRule {
@@ -418,7 +424,15 @@ void prune_fields(const BuildRule *rules, BuildConfig &config) {
     unsigned active = 0;
     for (unsigned i = 0; i < config.count; ++i) {
         if (tally[i].deactivated) continue;
-        config.fields[active++] = config.fields[i];
+        const auto &field = config.fields[i];
+        if (field.size == 8 && field.type == FieldType::Mask && !config.has_pruned_prefix_suffix(field)) {
+            // An eight-byte prefix occupies two input groups. The lower
+            // word is all wild if every prefix in this Trie ends in the first.
+            auto *rule = rules;
+            while (rule && read_rule_field(rule->record, field.field_index).mask_range <= 32) rule = rule->next;
+            if (!rule) config.pruned_prefix_suffixes |= uint64_t{1} << field.field_index;
+        }
+        config.fields[active++] = field;
     }
     config.count = active;
 }
@@ -526,7 +540,9 @@ private:
             if (field.input_index == previous_group) continue;
             previous_group = field.input_index;
             trie.offsets[trie.offset_size++] = field.offset;
-            if (field.size == 8) trie.offsets[trie.offset_size++] = field.offset + 4;
+            if (field.size == 8 && !config.has_pruned_prefix_suffix(field)) {
+                trie.offsets[trie.offset_size++] = field.offset + 4;
+            }
         }
         trie.root = make_node();
         auto *previous = rules;
@@ -850,9 +866,11 @@ private:
             auto *start = cursor;
             Node *branch;
             if (!extension) {
-                const auto field = normalize_field(def.type, def.size * 8,
-                                                   read_rule_field(rule.record, def.field_index));
-                branch = compile_field(def.type, def.size, field, cursor);
+                auto field = read_rule_field(rule.record, def.field_index);
+                const bool upper_only = config.has_pruned_prefix_suffix(def);
+                const auto size = upper_only ? 4u : def.size;
+                if (upper_only) field.value >>= 32;
+                branch = compile_field(def.type, size, normalize_field(def.type, size * 8, field), cursor);
             } else if (def.field_index <= extension->fields.size()) {
                 const auto &field = extension->fields[def.field_index - 1];
                 branch = compile_field(field.type, field.size, {field.value, field.limit}, cursor);

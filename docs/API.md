@@ -26,7 +26,7 @@
 | `Range` | 最小值 | 最大值，包含端点 |
 | `Bitmask` | 待比较值 | 位掩码，匹配时对输入和规则值应用同一掩码 |
 
-首字段必须为 1 字节且独占一组。其余字段可为 1、2、4 或 8 字节。同组字段必须相邻列出，合计 4 字节。一个 8 字节字段独占一组，查询时分两次读取。每组从组首字段的 `offset` 开始连续读取，调用方应保证缓冲区覆盖整个读取范围。标量内核按小端主机的字节顺序处理四字节输入组。
+首字段必须为 1 字节且独占一组。其余字段可为 1、2、4 或 8 字节。同组字段必须相邻列出，合计 4 字节。一个 8 字节字段独占一组，查询按 4 字节分两次读取。构建 8 字节 `Mask` 字段时，如果一棵 Trie 中的所有前缀长度都至多为 32，构建器会裁剪该字段的低 4 字节，只需读取一次。规则仍以一个 64 位值和一个前缀长度填写。每组从组首字段的 `offset` 开始连续读取，调用方应保证缓冲区覆盖读取范围。标量内核按小端主机的字节顺序处理四字节输入组。[DPDK 输入组配置](https://doc.dpdk.org/guides-25.11/prog_guide/packet_classif_access_ctrl.html#rule-definition)
 
 下面的完整示例匹配 TCP 协议和 IPv4 目的地址前缀。查询键共 5 字节，协议在偏移 0，地址在偏移 1。
 
@@ -117,4 +117,4 @@ int main() {
 
 在 Linux 上，`AclContext(max_rules, rule_fields, socket_id)` 可指定用于内部上下文、规则和索引的 NUMA 节点。`acl_socket_any` 使用默认分配。也可传入自定义 `std::pmr::memory_resource`，其生命周期须覆盖上下文。通过 `AclConfig::index_pages` 或 `TrieMatcher::build()` 的第五个参数传入 `IndexPagePolicy::PreferHugePages`，可为大型索引申请 Linux 透明大页。小索引或映射失败时使用常规分配，独立映射也应用显式指定的 NUMA 策略。[大页基准](../BENCHMARK_GUIDE.md#测试索引大页)
 
-`TrieMatcher::match()` 使用标量查询，`classify()` 每次最多打包 64 条再自动分派。`AclContext::classify()` 可通过 `AclAlgorithm` 指定算法。`Avx512Refill`、`Avx2Refill` 和 `SseRefill` 是相应入口的别名。请求的指令集不可用或批次小于 4 条时使用标量。各向量路径均支持 1、4、8、12 和 16 个类别。[批量分派](../ARCHITECTURE.md#批量分派)
+`TrieMatcher::match()` 使用标量查询，`classify()` 每次最多打包 64 条再自动分派。`AclContext::classify()` 可通过 `AclAlgorithm` 指定算法。`Avx512Idle` 和 `Avx512X16Idle` 可显式启用无掩码的转移表 gather，分别对应常规 AVX-512 和固定 X16 批量分派。`Avx512Refill`、`Avx2Refill` 和 `SseRefill` 是相应入口的别名。请求的指令集不可用或批次小于 4 条时使用标量。各向量路径均支持 1、4、8、12 和 16 个类别。[批量分派](../ARCHITECTURE.md#批量分派)

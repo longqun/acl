@@ -252,6 +252,9 @@ struct RuntimeIndex {
 void classify_avx512_refill(const RuntimeIndex &index, const MatchResult *matches,
                             const uint8_t *const *keys, uint32_t *results, std::size_t count,
                             unsigned categories, bool wide);
+void classify_avx512_idle(const RuntimeIndex &index, const MatchResult *matches,
+                          const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                          unsigned categories, bool wide);
 void classify_avx2_refill(const RuntimeIndex &index, const MatchResult *matches,
                           const uint8_t *const *keys, uint32_t *results, std::size_t count, unsigned categories);
 void classify_sse_refill(const RuntimeIndex &index, const MatchResult *matches,

@@ -32,22 +32,21 @@ std::size_t run_avx2(const RuntimeIndex &index, const MatchResult *matches, cons
     return count;
 }
 
-template <bool Wide, bool HasSse>
+template <bool Wide, bool HasSse, auto Classify = classify_avx512_refill>
 std::size_t run_avx512(const RuntimeIndex &index, const MatchResult *matches, const uint8_t *const *keys,
                        uint32_t *results, std::size_t count, unsigned categories) {
     std::size_t processed = 0;
     // Run complete chunks first and select one kernel for the final chunk.
     if (count > vector_lookup_chunk) {
         processed = (count - 1) / vector_lookup_chunk * vector_lookup_chunk;
-        classify_avx512_refill(index, matches, keys, results, processed, categories, Wide);
+        Classify(index, matches, keys, results, processed, categories, Wide);
         keys += processed;
         results += processed * categories;
     }
 
     const auto remaining = count - processed;
     if (remaining >= avx512_narrow) {
-        classify_avx512_refill(index, matches, keys, results, remaining, categories,
-                               Wide && remaining >= avx512_wide);
+        Classify(index, matches, keys, results, remaining, categories, Wide && remaining >= avx512_wide);
         return count;
     }
     if constexpr (HasSse) return processed + run_sse(index, matches, keys, results, remaining, categories);
@@ -61,7 +60,7 @@ VectorClassifier select_vector_classifier([[maybe_unused]] AclAlgorithm algorith
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (algorithm == AclAlgorithm::Scalar) return nullptr;
 
-    constexpr auto size = static_cast<std::size_t>(AclAlgorithm::SseRefill) + 1;
+    constexpr auto size = static_cast<std::size_t>(AclAlgorithm::Avx512X16Idle) + 1;
     static const auto classifiers = [] {
         __builtin_cpu_init();
         const bool sse = __builtin_cpu_supports("sse4.1");
@@ -85,6 +84,12 @@ VectorClassifier select_vector_classifier([[maybe_unused]] AclAlgorithm algorith
         table[static_cast<std::size_t>(AclAlgorithm::Avx512Refill)] = wide_classifier;
         table[static_cast<std::size_t>(AclAlgorithm::Avx2Refill)] = avx2_classifier;
         table[static_cast<std::size_t>(AclAlgorithm::SseRefill)] = sse_classifier;
+        if (avx512) {
+            table[static_cast<std::size_t>(AclAlgorithm::Avx512Idle)] = sse ?
+                run_avx512<true, true, classify_avx512_idle> : run_avx512<true, false, classify_avx512_idle>;
+            table[static_cast<std::size_t>(AclAlgorithm::Avx512X16Idle)] = sse ?
+                run_avx512<false, true, classify_avx512_idle> : run_avx512<false, false, classify_avx512_idle>;
+        }
         return table;
     }();
 

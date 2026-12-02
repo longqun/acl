@@ -23,10 +23,11 @@ constexpr uint32_t lane_indices[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 
 template <bool Wide> struct VectorType { using Type = __m256i; };
 template <> struct VectorType<true> { using Type = __m512i; };
 
-template <bool Wide>
+template <bool Wide, bool Unmasked = false>
 struct Simd {
     using Vector = typename VectorType<Wide>::Type;
     static constexpr bool wide = Wide;
+    static constexpr bool unmasked = Unmasked;
     static constexpr unsigned lanes = sizeof(Vector) / sizeof(uint32_t);
     static constexpr unsigned half = lanes / 2;
     static constexpr unsigned full = (1u << lanes) - 1;
@@ -114,6 +115,10 @@ struct Simd {
         if constexpr (Wide) return _mm512_mask_i32gather_epi32(old, mask, addr, table, sizeof(Transition));
         else return _mm256_mmask_i32gather_epi32(old, mask, addr, table, sizeof(Transition));
     }
+    static REFILL_TARGET Vector gather_transition_full(const int *table, Vector addr) {
+        if constexpr (Wide) return _mm512_i32gather_epi32(addr, table, sizeof(Transition));
+        else return _mm256_mmask_i32gather_epi32(set32(0), full, addr, table, sizeof(Transition));
+    }
     static REFILL_TARGET Vector match_field(Vector indices, const void *field, unsigned mask, bool narrow) {
         if constexpr (Wide) {
             if (narrow) return _mm512_mask_i32gather_epi32(set32(0), mask,
@@ -196,6 +201,10 @@ REFILL_TARGET void complete_flows(TrieFlow &search, Flow<S> &flow) {
     while (finished) {
         const auto indices = S::mask_and(flow.low, S::set32(address_mask));
         S::scatter(search.matches, finished, flow.packets, indices);
+        if constexpr (S::unmasked) {
+            flow.low = S::replace(flow.low, finished, S::set32(static_cast<uint32_t>(idle)));
+            flow.high = S::replace(flow.high, finished, S::set32(static_cast<uint32_t>(idle >> 32)));
+        }
         flow.active ^= finished;
         start_flows(search, flow, finished);
         finished = S::completed(flow.low) & flow.active;
@@ -217,16 +226,22 @@ REFILL_TARGET typename S::Vector next_word(const TrieFlow &search, Flow<S> &flow
 template <typename S>
 REFILL_TARGET typename S::Vector advance_flow(const TrieFlow &search, Flow<S> &flow, typename S::Vector word) {
     const auto addr = transition_address_avx512(word, flow.low, flow.high);
-    flow.low = S::gather_transition(search.low, addr, flow.active, flow.low);
-    flow.high = S::gather_transition(search.high, addr, flow.active, flow.high);
+    if constexpr (S::unmasked) {
+        // Inactive lanes receive zero bytes and advance back to the idle entry.
+        flow.low = S::gather_transition_full(search.low, addr);
+        flow.high = S::gather_transition_full(search.high, addr);
+    } else {
+        flow.low = S::gather_transition(search.low, addr, flow.active, flow.low);
+        flow.high = S::gather_transition(search.high, addr, flow.active, flow.high);
+    }
     return S::advance_word(word);
 }
 
 template <typename S>
 REFILL_TARGET void reset_flow(Flow<S> &flow) {
     const auto zero = S::set32(0);
-    flow.low = zero;
-    flow.high = zero;
+    flow.low = S::set32(S::unmasked ? static_cast<uint32_t>(idle) : 0);
+    flow.high = S::set32(S::unmasked ? static_cast<uint32_t>(idle >> 32) : 0);
     flow.packets = zero;
     flow.cursor = zero;
     flow.pointers_a = zero;
@@ -321,6 +336,13 @@ void classify_avx512_refill(const RuntimeIndex &index, const MatchResult *matche
                             unsigned categories, bool wide) {
     if (wide) search_refill<Simd<true>>(index, matches, keys, results, count, categories);
     else search_refill<Simd<false>>(index, matches, keys, results, count, categories);
+}
+
+void classify_avx512_idle(const RuntimeIndex &index, const MatchResult *matches,
+                          const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                          unsigned categories, bool wide) {
+    if (wide) search_refill<Simd<true, true>>(index, matches, keys, results, count, categories);
+    else search_refill<Simd<false, true>>(index, matches, keys, results, count, categories);
 }
 
 } // namespace cppacl::detail
