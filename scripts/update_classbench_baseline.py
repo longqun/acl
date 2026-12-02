@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the ClassBench suite and refresh its baseline in AGENTS.md and CLAUDE.md."""
+"""Run the IPv4 benchmark suite and refresh the baseline in AGENTS.md and CLAUDE.md."""
 import argparse
 import os
 from pathlib import Path
@@ -7,7 +7,7 @@ import platform
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA = ROOT / "benchmarks" / "hypersplit"
+DATA = ROOT / "benchmarks"
 BEGIN = "<!-- classbench-baseline:begin -->"
 END = "<!-- classbench-baseline:end -->"
 
@@ -32,9 +32,25 @@ def cpu_model():
     return platform.processor() or platform.machine()
 
 
-def run_case(executable, rules, repeats):
-    trace = DATA / "traces" / f"{rules.name}_trace"
-    result = subprocess.run([str(executable), str(rules), str(trace), str(repeats)],
+def benchmark_cases():
+    hypersplit = DATA / "hypersplit"
+    names = ["acl1"] + [f"{family}_{size}" for family in ("acl1", "fw1", "ipc1")
+                       for size in ("100", "1K", "5K", "10K")]
+    cases = {name: (hypersplit / "rules" / name, hypersplit / "traces" / f"{name}_trace")
+             for name in names}
+    dpdk = DATA / "dpdk"
+    dts = dpdk / "dts"
+    for number in range(1, 6):
+        name = f"acl{number}v4_10k"
+        cases[f"dts_{name}"] = ("--dpdk-ipv4", "--burst=64",
+                                dts / f"{name}_rule", dts / f"{name}_trace")
+    cases["intel_src_4096"] = ("--dpdk-ipv4", "--burst=64",
+                               dpdk / "intel_src_4096_rule", dpdk / "intel_src_4096_trace")
+    return cases
+
+
+def run_case(executable, case, arguments, repeats):
+    result = subprocess.run([executable, *arguments, str(repeats)],
                             check=True, stdout=subprocess.PIPE, text=True)
     metrics = {}
     for line in result.stdout.splitlines():
@@ -49,7 +65,7 @@ def run_case(executable, rules, repeats):
                                       ("trie_single", "trie_batch", "acl_scalar", "acl_native"))
     mib = 1024 ** 2
     return (
-        f"| {rules.name} | {int(metrics['rules']):,} | {int(metrics['packets']):,} | "
+        f"| {case} | {int(metrics['rules']):,} | {int(metrics['packets']):,} | "
         f"{single['Mqps']} | {batch['Mqps']} | {scalar['Mqps']} | {native['Mqps']} | "
         f"{single['build_ms']} | {native['build_ms']} | "
         f"{int(metrics['trie_index_bytes']) / mib:.2f} | {metrics['tries']} | `{metrics['trie_order']}` |"
@@ -89,12 +105,10 @@ def main():
     if any(doc.count(BEGIN) != 1 or doc.count(END) != 1 or doc.index(BEGIN) > doc.index(END)
            for doc in templates):
         raise SystemExit("each agent guide must contain exactly one baseline region")
-    cases = ["acl1"] + [f"{family}_{size}" for family in ("acl1", "fw1", "ipc1")
-                        for size in ("100", "1K", "5K", "10K")]
     rows = []
-    for case in cases:
+    for case, arguments in benchmark_cases().items():
         print(f"Measuring {case}", flush=True)
-        rows.append(run_case(executable, DATA / "rules" / case, args.repeats))
+        rows.append(run_case(executable, case, arguments, args.repeats))
     table = "\n".join([
         "",
         f"{cpu_model()}（{platform.machine()}），{compiler}，Release，{affinity}，每组 trace 重复 {args.repeats} 轮。",

@@ -185,9 +185,16 @@ class BuildRss(gdb.Command):
         super().__init__("acl-build-rss", gdb.COMMAND_USER)
 
     def invoke(self, arg, from_tty):
-        stop_at("cppacl::TrieMatcher::build(acl_rule const*, unsigned long, "
-                "std::array<cppacl::TupleField, 4ul> const&, unsigned long, cppacl::IndexPagePolicy, unsigned long)", "run")
-        proc = "/proc/{}".format(gdb.selected_inferior().pid)
+        breakpoints = gdb.rbreak(r"^cppacl::TrieMatcher::build[(]", minsyms=True)
+        if not breakpoints:
+            raise gdb.GdbError("The benchmark must retain TrieMatcher::build symbols.")
+        gdb.execute("run", to_string=True)
+        for breakpoint in breakpoints:
+            breakpoint.delete()
+        pid = gdb.selected_inferior().pid
+        if not pid:
+            raise gdb.GdbError("The benchmark did not enter TrieMatcher::build.")
+        proc = "/proc/{}".format(pid)
         before = rss_kib(proc + "/status")["VmRSS"]
         with open(proc + "/clear_refs", "w") as refs:
             refs.write("5\n")

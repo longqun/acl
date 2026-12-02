@@ -28,9 +28,20 @@ if(BUILD_TESTING)
     add_test(NAME classbench_smoke COMMAND benchmark_classbench
         "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/smoke.rules"
         "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/smoke.trace" 1)
+    set(DPDK_DATA "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/dpdk")
     add_test(NAME dpdk_acl_ipv4_fixture COMMAND benchmark_classbench --dpdk-ipv4
-        "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/dpdk/acl1v4_5_rule"
-        "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/dpdk/acl1v4_5_trace" 1)
+        "${DPDK_DATA}/acl1v4_5_rule" "${DPDK_DATA}/acl1v4_5_trace" 1)
+    set_tests_properties(dpdk_acl_ipv4_fixture PROPERTIES LABELS dpdk)
+    foreach(number RANGE 1 5)
+        set(case "acl${number}v4_10k")
+        add_test(NAME dpdk_dts_${case} COMMAND benchmark_classbench --dpdk-ipv4 --burst=64
+            "${DPDK_DATA}/dts/${case}_rule" "${DPDK_DATA}/dts/${case}_trace" 1)
+        set_tests_properties(dpdk_dts_${case} PROPERTIES LABELS "classbench;dpdk")
+    endforeach()
+    add_test(NAME classbench_intel_src_4096 COMMAND benchmark_classbench --dpdk-ipv4 --burst=64
+        "${DPDK_DATA}/intel_src_4096_rule" "${DPDK_DATA}/intel_src_4096_trace" 1)
+    set_tests_properties(classbench_intel_src_4096 PROPERTIES LABELS classbench)
+
     add_executable(trie_matcher_regression tests/trie_matcher.cpp)
     target_link_libraries(trie_matcher_regression PRIVATE cppacl_trie)
     add_test(NAME trie_matcher_regression COMMAND trie_matcher_regression)

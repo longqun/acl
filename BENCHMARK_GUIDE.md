@@ -1,6 +1,6 @@
 # ClassBench 基准
 
-仓库内置 13 组 ClassBench 规则和 trace，共 455,840 条报文记录，可离线验证分类结果和测量吞吐。程序先按规则顺序线性匹配，验证 trace 标签。单线程模式下，四种查询方式分别逐包核对结果后开始计时。[数据来源与校验](benchmarks/hypersplit/SOURCE.md) · [完整基准结果](AGENTS.md#classbench-基准)
+仓库内置 19 组 IPv4 性能用例，共 827,539 条报文记录。默认基准覆盖 13 组 HyperSplit ClassBench、5 组 DPDK DTS IPv4 和 1 组按 Intel 报告生成的源 IP 数据。单线程模式下，四种查询方式分别逐包核对线性参考结果后开始计时。[HyperSplit 数据](benchmarks/hypersplit/SOURCE.md) · [DPDK 数据和生成用例](benchmarks/dpdk/SOURCE.md) · [完整基准结果](AGENTS.md#classbench-基准)
 
 ## 快速验证
 
@@ -19,9 +19,9 @@ cmake --build build --target benchmark_classbench trie_matcher_regression
 ctest --test-dir build --output-on-failure
 ```
 
-CTest 覆盖接口回归、冒烟数据、DPDK 原始 IPv4 样例、13 组完整 trace 和一组大页索引测试。可用 `ctest --test-dir build -L classbench --output-on-failure` 只运行完整 trace 和大页索引用例。
+CTest 覆盖接口回归、冒烟数据、DPDK 原始 IPv4 小样例、19 组性能用例和一组大页索引测试。`ctest --test-dir build -L classbench --output-on-failure` 运行性能用例的完整 trace 校验和大页索引测试。`ctest --test-dir build -L dpdk --output-on-failure` 运行 DPDK 原始小样例及 DTS 数据。
 
-维护者在完整校验通过后，使用 Python 3 运行 `python3 scripts/update_classbench_baseline.py`，将实测环境和结果同步写入两份开发文档。脚本使用 Release 构建，每组 trace 默认计时 25 轮。在支持 CPU 亲和性的系统上，脚本默认固定到首个可用 CPU。可通过 `--build-dir`、`--cpu` 和 `--repeats` 调整测量参数。[AGENTS.md](AGENTS.md) · [CLAUDE.md](CLAUDE.md)
+维护者在完整校验通过后，使用 Python 3 运行 `python3 scripts/update_classbench_baseline.py`，将实测环境和结果同步写入两份开发文档。脚本使用 Release 构建，每组 trace 默认计时 25 轮。DTS 和源 IP 用例以 `--burst=64` 测量。脚本在支持 CPU 亲和性的系统上默认固定到首个可用 CPU。可通过 `--build-dir`、`--cpu` 和 `--repeats` 调整测量参数。[AGENTS.md](AGENTS.md) · [CLAUDE.md](CLAUDE.md)
 
 ## 跑单组数据
 
@@ -31,6 +31,12 @@ CTest 覆盖接口回归、冒烟数据、DPDK 原始 IPv4 样例、13 组完整
 ```
 
 选项写在规则和 trace 文件路径之前，省略最后的轮数时默认计时 5 轮。程序在计时前选序，再把顺序传入两个入口。可用 `--order=src-ip,dst-ip,src-port,dst-port` 跳过自动选序。原生入口按指定顺序安排输入组，并在首个端口出现的位置用线序一次读取两个端口。IPv4 适配器按传入顺序构建。
+
+公开的 ClassBench 规则和 trace 可以用 `--classbench-raw` 直接运行。该模式取 IPv4 五元组，跳过可选的 flags 字段和 trace 中用于生成报文的规则编号，按规则文件顺序线性匹配报文，再逐包校验分类结果。[大规模规则与 trace](benchmarks/classbench-large/README.md)
+
+```sh
+./build/benchmark_classbench --classbench-raw acl1_100k acl1_100k_trace 1
+```
 
 `--deduplicate-nodes` 为选序器和两个构建入口启用等价节点复用。`--ipv4-batch=128` 和 `--ipv4-batch=256` 调整 IPv4 适配器每次打包的条数。默认打包 64 条。`--burst` 控制基准提交给分类器的请求条数。
 

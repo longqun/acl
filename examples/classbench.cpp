@@ -82,21 +82,30 @@ void read_lines(const std::string &path, Read read) {
     if (!file.eof()) throw std::runtime_error("cannot read " + path);
 }
 
-std::vector<acl_rule> load_rules(const std::string &path, std::vector<Ipv4Rule> &native) {
+std::vector<acl_rule> load_rules(const std::string &path, std::vector<Ipv4Rule> &native, bool allow_flags) {
     std::vector<acl_rule> rules;
     read_lines(path, [&](std::istringstream &fields) {
         std::string src, dst, sport, sport_end, dport, dport_end, proto, extra;
         char source_separator, destination_separator;
         if (!(fields >> src >> dst >> sport >> source_separator >> sport_end
                      >> dport >> destination_separator >> dport_end >> proto) ||
-            fields >> extra || src.front() != '@' ||
+            src.front() != '@' ||
             source_separator != ':' || destination_separator != ':') {
             throw std::runtime_error("expected @source destination sport : end dport : end protocol/mask");
         }
-        if (rules.size() == UINT16_MAX) throw std::runtime_error("too many rules for 16-bit priority");
+        // Original ClassBench rules may include a flags/mask column after protocol.
+        if (allow_flags && fields >> extra) {
+            const auto slash = extra.find('/');
+            if (slash == std::string::npos) throw std::runtime_error("expected ClassBench flags/mask");
+        }
+        if (fields >> extra) throw std::runtime_error("unexpected field after ACL rule");
+        if (rules.size() == cppacl::acl_max_priority) {
+            throw std::runtime_error("too many rules for distinct AclContext priorities");
+        }
         acl_rule rule{};
         rule.id = rules.size() + 1;
-        rule.priority = UINT16_MAX - rules.size();
+        // TrieMatcher resolves equal priorities by ascending rule ID.
+        rule.priority = 1;
         rule.action = ACL_ACTION_ALLOW;
         auto &m = rule.match;
         const auto src_prefix = cidr(src.substr(1), m.src_ip_start, m.src_ip_end);
@@ -118,7 +127,7 @@ std::vector<acl_rule> load_rules(const std::string &path, std::vector<Ipv4Rule> 
         rules.push_back(rule);
         Ipv4Rule wire_rule{};
         wire_rule.userdata = rule.id;
-        wire_rule.priority = rule.priority;
+        wire_rule.priority = cppacl::acl_max_priority - static_cast<int32_t>(rules.size() - 1);
         wire_rule.category_mask = 1;
         wire_rule.fields[0] = {m.src_ip_start, src_prefix};
         wire_rule.fields[1] = {m.dst_ip_start, dst_prefix};
@@ -138,13 +147,16 @@ uint32_t trace_ip(std::string_view input) {
     return number(input, UINT32_MAX);
 }
 
-Trace load_trace(const std::string &path, uint32_t rule_count, bool dpdk_ipv4) {
+Trace load_trace(const std::string &path, uint32_t rule_count, bool dpdk_ipv4, bool classbench_raw) {
     Trace trace;
     read_lines(path, [&](std::istringstream &fields) {
         std::string src, dst, sport, dport, proto, label, extra;
-        if (!(fields >> src >> dst >> sport >> dport >> proto >> label) || fields >> extra) {
+        if (!(fields >> src >> dst >> sport >> dport >> proto >> label)) {
             throw std::runtime_error("expected source destination sport dport protocol rule_id");
         }
+        // Legacy ClassBench traces place a flags field before the rule number.
+        if ((dpdk_ipv4 || classbench_raw) && fields >> extra) label = extra;
+        if (fields >> extra) throw std::runtime_error("unexpected field after trace record");
         query_params query{};
         query.src_ip = trace_ip(src);
         query.dst_ip = trace_ip(dst);
@@ -152,9 +164,9 @@ Trace load_trace(const std::string &path, uint32_t rule_count, bool dpdk_ipv4) {
         query.dst_port = number(dport, UINT16_MAX);
         query.protocol = number(proto, UINT8_MAX);
         trace.queries.push_back(query);
-        // The bundled DPDK fixture uses rule indices starting at zero.
-        trace.labels.push_back(dpdk_ipv4 ? number(label, rule_count - 1) + 1
-                                        : number(label, rule_count));
+        // DPDK fixtures use rule indices starting at zero.
+        trace.labels.push_back(classbench_raw ? 0 : dpdk_ipv4 ? number(label, rule_count - 1) + 1
+                                                            : number(label, rule_count));
     });
     if (trace.queries.empty()) throw std::runtime_error("empty trace file " + path);
     return trace;
@@ -384,6 +396,7 @@ cppacl::FieldOrder parse_order(std::string_view input) {
 int main(int argc, char **argv) {
     try {
         bool dpdk_ipv4 = false;
+        bool classbench_raw = false;
         std::optional<cppacl::FieldOrder> order;
         std::size_t max_index_bytes = 0;
         std::size_t max_build_bytes = 0;
@@ -405,6 +418,8 @@ int main(int argc, char **argv) {
             constexpr std::string_view ipv4_batch_option = "--ipv4-batch=";
             if (argument == "--dpdk-ipv4") {
                 dpdk_ipv4 = true;
+            } else if (argument == "--classbench-raw") {
+                classbench_raw = true;
             } else if (argument == "--index-huge-pages") {
                 index_pages = cppacl::IndexPagePolicy::PreferHugePages;
             } else if (argument == "--deduplicate-nodes") {
@@ -449,14 +464,15 @@ int main(int argc, char **argv) {
             }
         }
         if (argc != first + 2 && argc != first + 3) {
-            std::cerr << "Usage: benchmark_classbench [--dpdk-ipv4] [--order=FIELDS] [--max-index-bytes=BYTES]"
+            std::cerr << "Usage: benchmark_classbench [--dpdk-ipv4|--classbench-raw] [--order=FIELDS] [--max-index-bytes=BYTES]"
                          " [--max-build-bytes=BYTES] [--deduplicate-nodes] [--ipv4-batch=64|128|256]"
                          " [--index-huge-pages] [--native-algorithm=ALGORITHM] [--cpus=LIST] [--burst=N] RULES TRACE [REPEATS]\n";
             return 2;
         }
+        if (dpdk_ipv4 && classbench_raw) throw std::runtime_error("select only one input format");
         std::vector<Ipv4Rule> native_rules;
-        const auto rules = load_rules(argv[first], native_rules);
-        const auto trace = load_trace(argv[first + 1], rules.size(), dpdk_ipv4);
+        const auto rules = load_rules(argv[first], native_rules, dpdk_ipv4 || classbench_raw);
+        auto trace = load_trace(argv[first + 1], rules.size(), dpdk_ipv4, classbench_raw);
         const auto trace_count = trace.queries.size();
         const auto burst = burst_size ? std::min<std::size_t>(*burst_size, trace_count)
                                      : cpus.empty() ? trace_count : std::size_t{64};
@@ -469,7 +485,9 @@ int main(int argc, char **argv) {
         if (repeats == 0) throw std::runtime_error("REPEATS must be positive");
         for (std::size_t i = 0; i < trace.queries.size(); ++i) {
             const auto expected = linear_match(rules, trace.queries[i]);
-            if (trace.labels[i] != expected) {
+            if (classbench_raw) {
+                trace.labels[i] = expected;
+            } else if (trace.labels[i] != expected) {
                 throw std::runtime_error("trace packet " + std::to_string(i + 1) +
                     " label " + std::to_string(trace.labels[i]) +
                     " disagrees with first matching rule " + std::to_string(expected));

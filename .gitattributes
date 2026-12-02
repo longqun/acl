@@ -1,3 +1,6 @@
 # Preserve the original byte representation of the upstream benchmark files.
 benchmarks/hypersplit/rules/* -text
 benchmarks/hypersplit/traces/* -text
+benchmarks/dpdk/*_rule -text
+benchmarks/dpdk/*_trace -text
+benchmarks/dpdk/dts/* -text -whitespace

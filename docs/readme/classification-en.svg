@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 226" role="img" aria-labelledby="title desc">
+  <title id="title">From DPDK ACL to a C++ application</title>
+  <desc id="desc">CPPACL ports the DPDK ACL v25.11 classification algorithms into a C++17 static library for an existing application.</desc>
+  <defs>
+    <linearGradient id="surface" x2="1" y2="1">
+      <stop stop-color="#0b142e"/>
+      <stop offset="1" stop-color="#161d45"/>
+    </linearGradient>
+    <linearGradient id="port" x2="1" y2="1">
+      <stop stop-color="#183661"/>
+      <stop offset="1" stop-color="#302365"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0 0l8 4-8 4z" fill="#81e1f1"/>
+    </marker>
+  </defs>
+  <rect width="960" height="226" rx="20" fill="url(#surface)"/>
+  <g fill="none" stroke="#81e1f1" stroke-width="1.8" marker-end="url(#arrow)">
+    <path d="M282 113h64"/>
+    <path d="M614 113h64"/>
+  </g>
+  <circle cx="282" cy="113" r="3" fill="#81e1f1"/>
+  <circle cx="614" cy="113" r="3" fill="#81e1f1"/>
+
+  <rect x="27" y="27" width="255" height="172" rx="14" fill="#152743" stroke="#305272"/>
+  <rect x="353" y="27" width="261" height="172" rx="14" fill="url(#port)" stroke="#7974e4"/>
+  <rect x="685" y="27" width="248" height="172" rx="14" fill="#2a233b" stroke="#865d5a"/>
+  <path d="M47 47h33m294 0h33m298 0h33" fill="none" stroke="#a3a5ff" stroke-width="2" stroke-linecap="round"/>
+  <path d="M47 47h33" stroke="#7cdeef" stroke-width="2" stroke-linecap="round"/>
+  <path d="M705 47h33" stroke="#f3bc7c" stroke-width="2" stroke-linecap="round"/>
+
+  <g font-family="system-ui, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+    <g font-size="16" font-weight="600">
+      <text x="47" y="78" fill="#9bdff0">Algorithm source</text>
+      <text x="374" y="78" fill="#c2bcff">C++17 port</text>
+      <text x="705" y="78" fill="#f3c89a">Integration</text>
+    </g>
+    <g font-size="28" font-weight="720" fill="#f4f8ff">
+      <text x="47" y="120">DPDK ACL</text>
+      <text x="374" y="120">CPPACL</text>
+      <text x="705" y="120">Your C++ app</text>
+    </g>
+    <g font-size="17" fill="#ccd6ef">
+      <text x="47" y="156">v25.11 ACL classifier</text>
+      <text x="374" y="156">Standalone static library</text>
+      <text x="705" y="156">Firewall, gateway, steering</text>
+    </g>
+  </g>
+</svg>
