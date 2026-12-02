@@ -22,7 +22,8 @@ enum class AclAlgorithm : uint8_t {
     Automatic, Scalar, Avx2, Avx512, Sse, Avx512X16, Avx512Refill, Avx2Refill, SseRefill,
     Avx512Idle, Avx512X16Idle, Avx512X32Pair,
     // All keys must have four readable bytes starting at the first field.
-    Avx512X32FirstGather
+    Avx512X32FirstGather,
+    Avx512X32QwordGather
 };
 
 struct FieldDef {

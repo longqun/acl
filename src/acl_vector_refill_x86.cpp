@@ -23,12 +23,13 @@ constexpr uint32_t lane_indices[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 
 template <bool Wide> struct VectorType { using Type = __m256i; };
 template <> struct VectorType<true> { using Type = __m512i; };
 
-template <bool Wide, bool Unmasked = false, bool GatherFirst = false>
+template <bool Wide, bool Unmasked = false, bool GatherFirst = false, bool QwordGather = false>
 struct Simd {
     using Vector = typename VectorType<Wide>::Type;
     static constexpr bool wide = Wide;
     static constexpr bool unmasked = Unmasked;
     static constexpr bool gather_first = GatherFirst;
+    static constexpr bool qword_gather = QwordGather;
     static constexpr unsigned lanes = sizeof(Vector) / sizeof(uint32_t);
     static constexpr unsigned half = lanes / 2;
     static constexpr unsigned full = (1u << lanes) - 1;
@@ -239,6 +240,19 @@ REFILL_TARGET typename S::Vector advance_flow(const TrieFlow &search, Flow<S> &f
         // Inactive lanes receive zero bytes and advance back to the idle entry.
         flow.low = S::gather_transition_full(search.low, addr);
         flow.high = S::gather_transition_full(search.high, addr);
+    } else if constexpr (S::qword_gather) {
+        static_assert(S::wide && sizeof(Transition) == 8);
+        // Each gather reads eight complete transitions. Split their halves back into sixteen 32-bit lanes.
+        const auto zero = _mm512_setzero_si512();
+        const auto lower = _mm512_mask_i32gather_epi64(zero, static_cast<__mmask8>(flow.active),
+            _mm512_castsi512_si256(addr), search.low, sizeof(Transition));
+        const auto upper = _mm512_mask_i32gather_epi64(zero, static_cast<__mmask8>(flow.active >> S::half),
+            _mm512_extracti64x4_epi64(addr, 1), search.low, sizeof(Transition));
+        const auto even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        const auto odd = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        // Completion ignores inactive lanes, and the next refill replaces both halves of their state.
+        flow.low = _mm512_permutex2var_epi32(lower, even, upper);
+        flow.high = _mm512_permutex2var_epi32(lower, odd, upper);
     } else {
         flow.low = S::gather_transition(search.low, addr, flow.active, flow.low);
         flow.high = S::gather_transition(search.high, addr, flow.active, flow.high);
@@ -392,6 +406,13 @@ void classify_avx512_first_gather(const RuntimeIndex &index, const MatchTable &m
                                   const uint8_t *const *keys, uint32_t *results, std::size_t count,
                                   unsigned categories, bool wide) {
     if (wide) search_refill<Simd<true, false, true>>(index, matches, keys, results, count, categories);
+    else classify_avx512_refill(index, matches, keys, results, count, categories, wide);
+}
+
+void classify_avx512_qword_gather(const RuntimeIndex &index, const MatchTable &matches,
+                                  const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                                  unsigned categories, bool wide) {
+    if (wide) search_refill<Simd<true, false, false, true>>(index, matches, keys, results, count, categories);
     else classify_avx512_refill(index, matches, keys, results, count, categories, wide);
 }
 

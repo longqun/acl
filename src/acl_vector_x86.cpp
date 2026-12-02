@@ -60,7 +60,7 @@ VectorClassifier select_vector_classifier([[maybe_unused]] AclAlgorithm algorith
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (algorithm == AclAlgorithm::Scalar) return nullptr;
 
-    constexpr auto size = static_cast<std::size_t>(AclAlgorithm::Avx512X32FirstGather) + 1;
+    constexpr auto size = static_cast<std::size_t>(AclAlgorithm::Avx512X32QwordGather) + 1;
     static const auto classifiers = [] {
         __builtin_cpu_init();
         const bool sse = __builtin_cpu_supports("sse4.1");
@@ -94,6 +94,9 @@ VectorClassifier select_vector_classifier([[maybe_unused]] AclAlgorithm algorith
             table[static_cast<std::size_t>(AclAlgorithm::Avx512X32FirstGather)] = sse ?
                 run_avx512<true, true, classify_avx512_first_gather> :
                 run_avx512<true, false, classify_avx512_first_gather>;
+            table[static_cast<std::size_t>(AclAlgorithm::Avx512X32QwordGather)] = sse ?
+                run_avx512<true, true, classify_avx512_qword_gather> :
+                run_avx512<true, false, classify_avx512_qword_gather>;
         }
         return table;
     }();

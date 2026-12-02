@@ -56,6 +56,7 @@ x86-64 向量路径由 GCC 或 Clang 构建。进程首次选择向量内核时�
 | `Avx512` | 以 256 条分块。完整块用 32 路。最后一块至少 32 条用 32 路，16–31 条用 16 路 |
 | `Avx512X32Pair` | 沿用 `Avx512` 的批量分派，X32 单类别每轮归并两组结果 |
 | `Avx512X32FirstGather` | 沿用 `Avx512` 的批量分派，X32 从首字段读取 4 字节并使用最低字节 |
+| `Avx512X32QwordGather` | 沿用 `Avx512` 的批量分派，X32 主循环每个活跃槽读取一条 64 位转移 |
 | `Avx512X16` | 以 256 条分块。完整块以及至少 16 条的最后一块用 16 路 |
 | `Avx512Idle` / `Avx512X16Idle` | 分别沿用 `Avx512` / `Avx512X16` 的批量宽度，使用无掩码的转移表 gather |
 | `Avx2` | 至少 16 条用 16 路 AVX2，较小批次转入 SSE4.1 分派 |
@@ -71,5 +72,7 @@ x86 批量查询用向量计算 DFA 和 QRANGE 的转移地址，在首字节及
 32 路和 16 路 AVX-512 都交错推进两组向量。内核用掩码把 MATCH 索引写回原报文位置，补入待查报文指针。同组槽位齐步推进时广播同一个偏移。槽位进度不一致时，按各自游标加载 32 位偏移，再用带掩码的置换将它们填入 64 位槽位的低半部并清零高半部。X16 用 128 位向量每次归并四个类别。X32 查 4 或 8 类时同样每次归并四个类别，查 12 或 16 类时用 512 位向量。比较优先级得到的掩码同时选择结果和优先级。 [DPDK 偏移计算](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L134-L173) · [DPDK 向量补槽](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L183-L303) · [DPDK X16 归并](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512x8.h#L203-L235) · [DPDK X32 归并](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512x16.h#L290-L320)
 
 默认 AVX-512 入口只为活跃槽读取转移表。显式选择 `Avx512Idle` 或 `Avx512X16Idle` 时，空闲槽从保留的自循环转移读取，四字节主循环可以执行全槽 gather。报文读取和结果写入仍按活跃槽位掩码执行。[DPDK 全槽转移](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L73-L93) · [DPDK 空闲转移](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run_avx512_common.h#L230-L255)
+
+`Avx512X32QwordGather` 在四字节主循环中用两次掩码 gather 分别读取每组 16 个槽的上下半组。两次置换再从完整转移条目中拆出低 32 位状态和高 32 位辅助数据。首字段仍只读取一个报文字节。[DPDK FIB 64 位表项读取](https://github.com/DPDK/dpdk/blob/v25.11/lib/fib/dir24_8_avx512.c#L95-L130)
 
 AVX2 和 SSE4.1 的每个槽位负责一次报文与 Trie 的查找。QRANGE 地址计算用 `psignb` 将边界比较结果转成 0 或 1，再用乘加指令求出转移偏移。在完成时，内核将当前 Trie 的匹配值归并到该报文的完成记录，再为槽位启动下一次查找。多类别归并按四个类别一组比较优先级。完成记录在该报文的全部 Trie 都处理完后可复用。 [DPDK 转移地址计算](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_vect.h#L62-L75) · [DPDK 补槽和完成记录](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_run.h#L127-L169)

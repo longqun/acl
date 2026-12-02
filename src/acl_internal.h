@@ -286,6 +286,9 @@ void classify_avx512_pair(const RuntimeIndex &index, const MatchTable &matches,
 void classify_avx512_first_gather(const RuntimeIndex &index, const MatchTable &matches,
                                   const uint8_t *const *keys, uint32_t *results, std::size_t count,
                                   unsigned categories, bool wide);
+void classify_avx512_qword_gather(const RuntimeIndex &index, const MatchTable &matches,
+                                  const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                                  unsigned categories, bool wide);
 void classify_avx2_refill(const RuntimeIndex &index, const MatchTable &matches,
                           const uint8_t *const *keys, uint32_t *results, std::size_t count, unsigned categories);
 void classify_sse_refill(const RuntimeIndex &index, const MatchTable &matches,

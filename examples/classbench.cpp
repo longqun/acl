@@ -429,6 +429,7 @@ int main(int argc, char **argv) {
                 else if (name == "avx512x16-idle") algorithm = cppacl::AclAlgorithm::Avx512X16Idle;
                 else if (name == "avx512x32-pair") algorithm = cppacl::AclAlgorithm::Avx512X32Pair;
                 else if (name == "avx512x32-first-gather") algorithm = cppacl::AclAlgorithm::Avx512X32FirstGather;
+                else if (name == "avx512x32-qword-gather") algorithm = cppacl::AclAlgorithm::Avx512X32QwordGather;
                 else if (name == "avx512-refill") algorithm = cppacl::AclAlgorithm::Avx512Refill;
                 else if (name == "avx2-refill") algorithm = cppacl::AclAlgorithm::Avx2Refill;
                 else if (name == "sse-refill") algorithm = cppacl::AclAlgorithm::SseRefill;

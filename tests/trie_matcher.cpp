@@ -253,6 +253,7 @@ void batch_across_tries() {
         for (const auto algorithm : {Algorithm::Automatic, Algorithm::Avx512, Algorithm::Avx512X16,
                                      Algorithm::Avx512Idle, Algorithm::Avx512X16Idle,
                                      Algorithm::Avx512X32Pair, Algorithm::Avx512X32FirstGather,
+                                     Algorithm::Avx512X32QwordGather,
                                      Algorithm::Avx512Refill, Algorithm::Avx2, Algorithm::Avx2Refill,
                                      Algorithm::Sse, Algorithm::SseRefill}) {
             for (const unsigned count : {3, 4, 7, 8, 12, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 255, 256, 257, 265}) {
@@ -684,6 +685,7 @@ void native_vector_batches() {
     for (const auto algorithm : {Algorithm::Scalar, Algorithm::Sse, Algorithm::SseRefill, Algorithm::Avx2,
                                  Algorithm::Avx2Refill, Algorithm::Avx512X16, Algorithm::Avx512,
                                  Algorithm::Avx512Idle, Algorithm::Avx512X16Idle, Algorithm::Avx512X32Pair,
+                                 Algorithm::Avx512X32QwordGather,
                                  Algorithm::Avx512Refill, Algorithm::Automatic, static_cast<Algorithm>(UINT8_MAX)}) {
         for (const unsigned count : {3, 4, 7, 8, 15, 16, 17, 24, 31, 32, 33, 47, 64, 255, 256, 257, 549}) {
             std::array<uint32_t, 550> results;
@@ -739,7 +741,8 @@ void native_refill_offsets() {
 
     // A miss in the first group restarts its slot at offset 9 while another slot reads offset 1.
     for (auto algorithm : {Algorithm::Avx512X16, Algorithm::Avx512, Algorithm::Avx512X16Idle,
-                           Algorithm::Avx512Idle, Algorithm::Avx512X32Pair, Algorithm::Avx512X32FirstGather}) {
+                           Algorithm::Avx512Idle, Algorithm::Avx512X32Pair, Algorithm::Avx512X32FirstGather,
+                           Algorithm::Avx512X32QwordGather}) {
         for (unsigned count : {16, 17, 32, 33, 63, 64, 65, 255, 256, 257, 265}) {
             std::array<uint32_t, keys.size() + 1> actual;
             actual.fill(UINT32_MAX);
