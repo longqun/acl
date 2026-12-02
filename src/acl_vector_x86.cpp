@@ -18,14 +18,14 @@ constexpr unsigned avx512_narrow = 16;
 constexpr unsigned avx2_width = 16;
 constexpr unsigned sse_min_width = 4;
 
-std::size_t run_sse(const RuntimeIndex &index, const MatchResult *matches, const uint8_t *const *keys,
+std::size_t run_sse(const RuntimeIndex &index, const MatchTable &matches, const uint8_t *const *keys,
                     uint32_t *results, std::size_t count, unsigned categories) {
     if (count < sse_min_width) return 0;
     classify_sse_refill(index, matches, keys, results, count, categories);
     return count;
 }
 
-std::size_t run_avx2(const RuntimeIndex &index, const MatchResult *matches, const uint8_t *const *keys,
+std::size_t run_avx2(const RuntimeIndex &index, const MatchTable &matches, const uint8_t *const *keys,
                      uint32_t *results, std::size_t count, unsigned categories) {
     if (count < avx2_width) return run_sse(index, matches, keys, results, count, categories);
     classify_avx2_refill(index, matches, keys, results, count, categories);
@@ -33,7 +33,7 @@ std::size_t run_avx2(const RuntimeIndex &index, const MatchResult *matches, cons
 }
 
 template <bool Wide, bool HasSse, auto Classify = classify_avx512_refill>
-std::size_t run_avx512(const RuntimeIndex &index, const MatchResult *matches, const uint8_t *const *keys,
+std::size_t run_avx512(const RuntimeIndex &index, const MatchTable &matches, const uint8_t *const *keys,
                        uint32_t *results, std::size_t count, unsigned categories) {
     std::size_t processed = 0;
     // Run complete chunks first and select one kernel for the final chunk.
@@ -60,7 +60,7 @@ VectorClassifier select_vector_classifier([[maybe_unused]] AclAlgorithm algorith
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     if (algorithm == AclAlgorithm::Scalar) return nullptr;
 
-    constexpr auto size = static_cast<std::size_t>(AclAlgorithm::Avx512X16Idle) + 1;
+    constexpr auto size = static_cast<std::size_t>(AclAlgorithm::Avx512X32FirstGather) + 1;
     static const auto classifiers = [] {
         __builtin_cpu_init();
         const bool sse = __builtin_cpu_supports("sse4.1");
@@ -89,6 +89,11 @@ VectorClassifier select_vector_classifier([[maybe_unused]] AclAlgorithm algorith
                 run_avx512<true, true, classify_avx512_idle> : run_avx512<true, false, classify_avx512_idle>;
             table[static_cast<std::size_t>(AclAlgorithm::Avx512X16Idle)] = sse ?
                 run_avx512<false, true, classify_avx512_idle> : run_avx512<false, false, classify_avx512_idle>;
+            table[static_cast<std::size_t>(AclAlgorithm::Avx512X32Pair)] = sse ?
+                run_avx512<true, true, classify_avx512_pair> : run_avx512<true, false, classify_avx512_pair>;
+            table[static_cast<std::size_t>(AclAlgorithm::Avx512X32FirstGather)] = sse ?
+                run_avx512<true, true, classify_avx512_first_gather> :
+                run_avx512<true, false, classify_avx512_first_gather>;
         }
         return table;
     }();

@@ -49,7 +49,7 @@ void resolve_categories(Completion &done, const MatchResult &match, unsigned cat
 template <unsigned Width>
 struct Search {
     const RuntimeIndex &index;
-    const MatchResult *matches;
+    const MatchTable &matches;
     const uint8_t *const *keys;
     uint32_t *results;
     std::size_t remaining;
@@ -60,7 +60,7 @@ struct Search {
     std::array<Completion, Width> completions;
     Cursor slots[Width];
 
-    Search(const RuntimeIndex &idx, const MatchResult *match_table, const uint8_t *const *data,
+    Search(const RuntimeIndex &idx, const MatchTable &match_table, const uint8_t *const *data,
            uint32_t *output, std::size_t count, unsigned result_categories)
         : index(idx), matches(match_table), keys(data), results(output), remaining(count),
           categories(result_categories) {}
@@ -93,15 +93,16 @@ struct Search {
     Transition complete(Transition state, unsigned slot) {
         while (is_match(state)) {
             auto &done = *slots[slot].completion;
-            const auto &match = matches[state & address_mask];
+            const auto match_id = state & address_mask;
             const bool first = done.remaining == index.trie_count;
             if (categories == 1) {
-                if (first || done.priorities[0] <= match.priorities[0]) {
-                    done.priorities[0] = match.priorities[0];
-                    done.output[0] = match.values[0];
+                const auto match = matches.first(match_id);
+                if (first || done.priorities[0] <= match.priority) {
+                    done.priorities[0] = match.priority;
+                    done.output[0] = match.value;
                 }
             } else {
-                resolve_categories(done, match, categories, first);
+                resolve_categories(done, matches.full()[match_id], categories, first);
             }
             --done.remaining;
             --active;
@@ -138,7 +139,7 @@ void complete_sse(Search<Width> &search, SseFlow &flow, unsigned slot) {
 
 template <unsigned Groups>
 __attribute__((target("sse4.1")))
-void search_sse(const RuntimeIndex &index, const MatchResult *matches, const uint8_t *const *keys,
+void search_sse(const RuntimeIndex &index, const MatchTable &matches, const uint8_t *const *keys,
                 uint32_t *results, std::size_t count, unsigned categories) {
     constexpr unsigned lanes = 4;
     Search<Groups * lanes> search(index, matches, keys, results, count, categories);
@@ -221,7 +222,7 @@ __m256i avx2_words(AvxSearch &search, unsigned slot) {
 } // namespace
 
 __attribute__((target("avx2"), force_align_arg_pointer))
-void classify_avx2_refill(const RuntimeIndex &index, const MatchResult *matches, const uint8_t *const *keys,
+void classify_avx2_refill(const RuntimeIndex &index, const MatchTable &matches, const uint8_t *const *keys,
                           uint32_t *results, std::size_t count, unsigned categories) {
     AvxSearch search(index, matches, keys, results, count, categories);
     auto a = start_avx2(search, 0);
@@ -250,7 +251,7 @@ void classify_avx2_refill(const RuntimeIndex &index, const MatchResult *matches,
     }
 }
 
-void classify_sse_refill(const RuntimeIndex &index, const MatchResult *matches, const uint8_t *const *keys,
+void classify_sse_refill(const RuntimeIndex &index, const MatchTable &matches, const uint8_t *const *keys,
                          uint32_t *results, std::size_t count, unsigned categories) {
     if (count >= 8) search_sse<2>(index, matches, keys, results, count, categories);
     else search_sse<1>(index, matches, keys, results, count, categories);

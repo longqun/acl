@@ -186,9 +186,29 @@ struct Edge {
     Node *child;
 };
 
-struct BuildMatch {
+struct SingleMatch {
     uint32_t value;
     int32_t priority;
+};
+static_assert(sizeof(SingleMatch) == 8);
+
+struct MatchTable {
+    const std::byte *data;
+    bool compact;
+
+    const SingleMatch *single() const {
+        assert(compact);
+        return reinterpret_cast<const SingleMatch *>(data);
+    }
+    const MatchResult *full() const {
+        assert(!compact);
+        return reinterpret_cast<const MatchResult *>(data);
+    }
+    SingleMatch first(std::size_t index) const {
+        if (compact) return single()[index];
+        const auto &record = full()[index];
+        return {record.values[0], record.priorities[0]};
+    }
 };
 
 struct Node {
@@ -200,7 +220,7 @@ struct Node {
     uint16_t min_add;
     uint16_t entries;
     NodeType type;
-    BuildMatch *match;
+    SingleMatch *match;
     // Recycled nodes store a free-list link. Compaction reuses it to forward nodes.
     union {
         Transition encoded;
@@ -232,7 +252,7 @@ struct IndexAllocation {
 };
 
 struct RuntimeIndex;
-using VectorClassifier = std::size_t (*)(const RuntimeIndex &, const MatchResult *, const uint8_t *const *,
+using VectorClassifier = std::size_t (*)(const RuntimeIndex &, const MatchTable &, const uint8_t *const *,
                                          uint32_t *, std::size_t, unsigned);
 VectorClassifier select_vector_classifier(AclAlgorithm algorithm) noexcept;
 
@@ -246,6 +266,7 @@ struct RuntimeIndex {
     const Transition *transitions = nullptr;
     uint32_t match_index = 0;
     unsigned trie_count = 0;
+    bool compact_matches = false;
     std::size_t bytes = 0;
 
     void classify(const uint8_t *const *keys, uint32_t *results,
@@ -254,15 +275,21 @@ struct RuntimeIndex {
 };
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-void classify_avx512_refill(const RuntimeIndex &index, const MatchResult *matches,
+void classify_avx512_refill(const RuntimeIndex &index, const MatchTable &matches,
                             const uint8_t *const *keys, uint32_t *results, std::size_t count,
                             unsigned categories, bool wide);
-void classify_avx512_idle(const RuntimeIndex &index, const MatchResult *matches,
+void classify_avx512_idle(const RuntimeIndex &index, const MatchTable &matches,
                           const uint8_t *const *keys, uint32_t *results, std::size_t count,
                           unsigned categories, bool wide);
-void classify_avx2_refill(const RuntimeIndex &index, const MatchResult *matches,
+void classify_avx512_pair(const RuntimeIndex &index, const MatchTable &matches,
+                          const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                          unsigned categories, bool wide);
+void classify_avx512_first_gather(const RuntimeIndex &index, const MatchTable &matches,
+                                  const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                                  unsigned categories, bool wide);
+void classify_avx2_refill(const RuntimeIndex &index, const MatchTable &matches,
                           const uint8_t *const *keys, uint32_t *results, std::size_t count, unsigned categories);
-void classify_sse_refill(const RuntimeIndex &index, const MatchResult *matches,
+void classify_sse_refill(const RuntimeIndex &index, const MatchTable &matches,
                          const uint8_t *const *keys, uint32_t *results, std::size_t count, unsigned categories);
 #endif
 

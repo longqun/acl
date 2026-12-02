@@ -164,6 +164,7 @@ class Pool {
         std::byte *cursor;
         std::size_t remaining;
         std::size_t allocation_bytes;
+        bool pinned;
     };
     struct Free { Free *next; };
 
@@ -177,26 +178,68 @@ public:
     void clear() {
         while (block_) {
             auto *next = block_->next;
-            available_bytes_ += block_->allocation_bytes;
-#if defined(__linux__)
-            ::munmap(block_, block_->allocation_bytes);
-#else
-            std::free(block_);
-#endif
+            release_block(block_);
             block_ = next;
         }
-        free_nodes_ = nullptr;
-        free_matches_ = nullptr;
-        free_masks_ = nullptr;
-        free_edges_.fill(nullptr);
+        reset_free_lists();
     }
 
     std::size_t used_bytes() const {
         std::size_t used = 0;
         for (auto *block = block_; block; block = block->next) {
-            used += block->allocation_bytes - sizeof(Block) - block->remaining;
+            used += block_used(*block);
         }
         return used;
+    }
+
+    template <typename Visit>
+    void release_empty_blocks(Visit visit) {
+        if (!block_ || !block_->next) return;
+        struct Slab {
+            uintptr_t address;
+            std::size_t bytes;
+            bool live;
+        };
+        std::vector<Slab> slabs;
+        for (auto *block = block_; block; block = block->next) {
+            slabs.push_back({reinterpret_cast<uintptr_t>(block), block->allocation_bytes, block->pinned});
+        }
+        std::sort(slabs.begin(), slabs.end(), [](const Slab &a, const Slab &b) {
+            return a.address < b.address;
+        });
+        auto *recent = &slabs.back();
+        const auto slab_of = [&](const void *object) -> Slab & {
+            const auto address = reinterpret_cast<uintptr_t>(object);
+            if (address - recent->address >= recent->bytes) {
+                const auto next = std::upper_bound(slabs.begin(), slabs.end(), address,
+                    [](uintptr_t value, const Slab &slab) { return value < slab.address; });
+                assert(next != slabs.begin());
+                recent = &*std::prev(next);
+                assert(address - recent->address < recent->bytes);
+            }
+            return *recent;
+        };
+        visit([&](const void *object) { slab_of(object).live = true; });
+
+        std::size_t reclaimable = 0;
+        std::size_t kept_used = 0;
+        for (auto *block = block_; block; block = block->next) {
+            if (slab_of(block).live) kept_used += block_used(*block);
+            else reclaimable += block->allocation_bytes;
+        }
+        // Drop the global free lists in bulk if the released capacity covers
+        // all the space we might lose from recycled slots in retained blocks.
+        if (!reclaimable || reclaimable < kept_used) return;
+        reset_free_lists();
+        auto **link = &block_;
+        while (auto *block = *link) {
+            if (slab_of(block).live) {
+                link = &block->next;
+            } else {
+                *link = block->next;
+                release_block(block);
+            }
+        }
     }
 
     std::size_t available_bytes() const { return available_bytes_; }
@@ -217,12 +260,26 @@ public:
         auto *memory = static_cast<std::byte *>(std::calloc(1, bytes));
         if (!memory) return false;
 #endif
-        block_ = ::new (memory) Block{block_, memory + sizeof(Block), payload_bytes, bytes};
+        block_ = ::new (memory) Block{block_, memory + sizeof(Block), payload_bytes, bytes, false};
         available_bytes_ -= bytes;
         return true;
     }
 
     std::byte *scratch(std::size_t bytes) {
+        auto *result = allocate_bytes(bytes);
+        block_->pinned = true;
+        return result;
+    }
+
+private:
+    void reset_free_lists() {
+        free_nodes_ = nullptr;
+        free_matches_ = nullptr;
+        free_masks_ = nullptr;
+        free_edges_.fill(nullptr);
+    }
+
+    std::byte *allocate_bytes(std::size_t bytes) {
         if (bytes > std::numeric_limits<std::size_t>::max() - build_pool_alignment) {
             throw std::bad_alloc();
         }
@@ -240,19 +297,20 @@ public:
         return result;
     }
 
+public:
     Node *node() {
         auto *node = free_nodes_;
         if (node) {
             free_nodes_ = node->next_free;
             std::memset(node, 0, sizeof(*node));
         } else {
-            node = construct<Node>(scratch(sizeof(Node)), 1);
+            node = construct<Node>(allocate_bytes(sizeof(Node)), 1);
         }
         node->encoded = unresolved;
         return node;
     }
 
-    BuildMatch *match(unsigned categories) { return allocate<BuildMatch>(categories, free_matches_); }
+    SingleMatch *match(unsigned categories) { return allocate<SingleMatch>(categories, free_matches_); }
     DenseEdgeMask *mask() { return allocate<DenseEdgeMask>(1, free_masks_); }
     Edge *edges(unsigned count) { return allocate<Edge>(count, free_edges_[edge_size_class(count)]); }
 
@@ -260,11 +318,24 @@ public:
         node->next_free = free_nodes_;
         free_nodes_ = node;
     }
-    void recycle(BuildMatch *match) { put(match, free_matches_); }
+    void recycle(SingleMatch *match) { put(match, free_matches_); }
     void recycle(DenseEdgeMask *mask) { put(mask, free_masks_); }
     void recycle(Edge *edges, unsigned count) { put(edges, free_edges_[edge_size_class(count)]); }
 
 private:
+    static std::size_t block_used(const Block &block) {
+        return block.allocation_bytes - sizeof(Block) - block.remaining;
+    }
+
+    void release_block(Block *block) {
+        available_bytes_ += block->allocation_bytes;
+#if defined(__linux__)
+        ::munmap(block, block->allocation_bytes);
+#else
+        std::free(block);
+#endif
+    }
+
     static unsigned edge_size_class(unsigned capacity) {
         if (capacity <= edge_block) return capacity - 1;
         return edge_block + capacity / edge_block - 2;
@@ -295,7 +366,7 @@ private:
             std::memset(block, 0, bytes);
             return construct<T>(block, count);
         }
-        return construct<T>(scratch(bytes), count);
+        return construct<T>(allocate_bytes(bytes), count);
     }
 
     std::size_t available_bytes_;
@@ -488,14 +559,22 @@ public:
             if (candidate.last) {
                 if (count + 1 == tries.size()) throw std::length_error("ACL exceeds eight Tries");
                 remaining = std::exchange(candidate.last->next, nullptr);
-                free_node(candidate.trie.root);
 
                 // Both branches start with the configuration already
                 // pruned for their common rule set.
                 auto *config = ::new (scratch(sizeof(BuildConfig))) BuildConfig(*rules->config);
                 for (auto *rule = remaining; rule; rule = rule->next) rule->config = config;
-                candidate = build_one(rules, std::numeric_limits<int32_t>::max());
-                assert(!candidate.last);
+                if (!candidate.kept_prefix || !prune_prefix(candidate.trie, rules)) {
+                    free_node(candidate.trie.root);
+                    candidate = build_one(rules, unsplit_growth);
+                    assert(!candidate.last);
+                }
+                pool_.release_empty_blocks([&](auto keep) {
+                    for (unsigned i = 0; i < count; ++i) mark_allocations(*tries[i].root, keep);
+                    mark_allocations(*candidate.trie.root, keep);
+                    for (unsigned i = 0; i < count; ++i) clear_prune_marks(*tries[i].root);
+                    clear_prune_marks(*candidate.trie.root);
+                });
             }
             tries[count++] = candidate.trie;
             rules = remaining;
@@ -521,19 +600,17 @@ public:
     }
 
 private:
+    static constexpr unsigned unsplit_growth = std::numeric_limits<int32_t>::max();
+
     struct Candidate {
         BuildTrie trie;
         BuildRule *last = nullptr;
         std::size_t max_accepted_growth = 0;
+        bool kept_prefix = false;
     };
 
-    Candidate build_one(BuildRule *&rules, unsigned growth) {
-        auto &config = *rules->config;
-        prune_fields(rules, config);
-        rules = sort_rules(rules);
-
-        Candidate candidate;
-        auto &trie = candidate.trie;
+    static void set_offsets(BuildTrie &trie, const BuildConfig &config) {
+        trie.offset_size = 0;
         unsigned previous_group = alphabet_size;
         for (unsigned i = 0; i < config.count; ++i) {
             const auto &field = config.fields[i];
@@ -544,18 +621,134 @@ private:
                 trie.offsets[trie.offset_size++] = field.offset + 4;
             }
         }
+    }
+
+    Candidate build_one(BuildRule *&rules, unsigned growth) {
+        auto &config = *rules->config;
+        prune_fields(rules, config);
+        rules = sort_rules(rules);
+
+        Candidate candidate;
+        auto &trie = candidate.trie;
+        set_offsets(trie, config);
         trie.root = make_node();
-        auto *previous = rules;
+        BuildRule *previous = nullptr;
+        uint64_t wild_fields = 0;
+        if (growth != unsplit_growth) {
+            for (unsigned i = 1; i < config.count; ++i) {
+                wild_fields |= uint64_t{1} << config.fields[i].field_index;
+            }
+        }
         for (auto *rule = rules; rule; rule = rule->next) {
-            const auto increase = insert(trie.root, *rule);
+            const auto before = wild_fields;
+            for (auto fields = before; fields; fields &= fields - 1) {
+                const auto field = __builtin_ctzll(fields);
+                if (rule->wildness[field] != 100) wild_fields &= ~(uint64_t{1} << field);
+            }
+            // A split often starts on the first rule that constrains a field.
+            // Save the old root only at those boundaries.
+            const bool checkpoint = previous && before != wild_fields;
+            const auto increase = insert(trie.root, *rule, growth, checkpoint);
             if (increase > growth) {
+                assert(previous);
                 candidate.last = previous;
+                candidate.kept_prefix = checkpoint;
                 break;
             }
             candidate.max_accepted_growth = std::max(candidate.max_accepted_growth, increase);
             previous = rule;
         }
         return candidate;
+    }
+
+    using ByteLevels = std::array<uint16_t, 1 + 4 * offset_count>;
+
+    bool prune_prefix(BuildTrie &trie, BuildRule *rules) {
+        auto &original = *rules->config;
+        auto reduced = original;
+        prune_fields(rules, reduced);
+        if (reduced.count != original.count || reduced.pruned_prefix_suffixes != original.pruned_prefix_suffixes) {
+            std::array<bool, alphabet_size> kept{};
+            for (unsigned i = 0; i < reduced.count; ++i) kept[reduced.fields[i].input_index] = true;
+            ByteLevels next_level{};
+            unsigned depth = 0;
+            unsigned group = alphabet_size;
+            for (unsigned i = 0; i < original.count; ++i) {
+                const auto &field = original.fields[i];
+                if (field.input_index == group) continue;
+                group = field.input_index;
+                const unsigned width = i == 0 ? 1 : field.size == 8 && !original.has_pruned_prefix_suffix(field) ? 8 : 4;
+                for (unsigned byte = 0; byte < width; ++byte, ++depth) {
+                    const bool skip = !kept[group] || (byte >= 4 && reduced.has_pruned_prefix_suffix(field));
+                    next_level[depth] = depth + skip;
+                }
+            }
+            next_level[depth] = depth;
+            for (auto level = depth; level-- > 0;) {
+                if (next_level[level] != level) next_level[level] = next_level[level + 1];
+            }
+            if (!prune_levels(*trie.root, 0, next_level)) return false;
+            clear_prune_marks(*trie.root);
+            set_offsets(trie, reduced);
+        }
+        original = reduced;
+        return true;
+    }
+
+    bool prune_levels(Node &node, unsigned level, const ByteLevels &next_level) {
+        if (node.match || node.entries) return true;
+        node.entries = 1;
+        const auto kept = next_level[level + 1];
+        for (unsigned i = 0; i < node.edge_count; ++i) {
+            auto &edge = node.edges[i];
+            auto *child = edge.child;
+            for (auto skip = level + 1; skip < kept; ++skip) {
+                // Wildness can round a nearly full 64-bit range to 100.
+                // Rebuild if the old tree actually constrains a removed byte.
+                if (child->edge_count != 1 || child->bytes.words != all_bytes.words) return false;
+                child = child->edges[0].child;
+            }
+            if (!prune_levels(*child, kept, next_level)) return false;
+            if (child != edge.child) {
+                auto *old = edge.child;
+                unsigned existing = 0;
+                while (existing < i && node.edges[existing].child != child) ++existing;
+                if (existing == i) {
+                    ++child->references;
+                    edge.child = child;
+                } else {
+                    auto &mask = node.edges[existing].mask;
+                    auto bytes = mask.bits();
+                    bytes.include(edge.mask.bits());
+                    set_mask(mask, bytes);
+                    release_mask(edge.mask.dense());
+                    edge = {};
+                }
+                release(old);
+            }
+        }
+        if (kept != level + 1) compact(&node);
+        return true;
+    }
+
+    template <typename Keep>
+    static void mark_allocations(Node &node, Keep keep) {
+        if (node.entries) return;
+        node.entries = 1;
+        keep(&node);
+        if (node.match) keep(node.match);
+        if (node.edges) keep(node.edges);
+        for (unsigned i = 0; i < node.edge_count; ++i) {
+            const auto &edge = node.edges[i];
+            if (const auto *mask = edge.mask.dense()) keep(mask);
+            mark_allocations(*edge.child, keep);
+        }
+    }
+
+    static void clear_prune_marks(Node &node) {
+        if (!node.entries) return;
+        node.entries = 0;
+        for (unsigned i = 0; i < node.edge_count; ++i) clear_prune_marks(*node.edges[i].child);
     }
 
     void release(Node *node) {
@@ -588,13 +781,14 @@ private:
         release_mask(old);
     }
 
+    template <bool ReleaseChildren = true>
     void free_node(Node *node) {
         assert(node->references == 0);
         for (unsigned i = 0; i < node->edge_count; ++i) {
             const auto &edge = node->edges[i];
             if (auto *child = edge.child) {
                 release_mask(edge.mask.dense());
-                release(child);
+                if constexpr (ReleaseChildren) release(child);
             }
         }
         if (node->match) pool_.recycle(node->match);
@@ -897,10 +1091,50 @@ private:
         return root;
     }
 
-    std::size_t insert(Node *root, const BuildRule &rule) {
+    static void unlink_checkpoint(Node *node, Node *&released, std::size_t &count) {
+        node->next_free = released;
+        released = node;
+        ++count;
+        for (unsigned i = 0; i < node->edge_count; ++i) {
+            auto *child = node->edges[i].child;
+            assert(child && child->references);
+            if (--child->references == 0) unlink_checkpoint(child, released, count);
+        }
+    }
+
+    std::size_t insert(Node *&root, const BuildRule &rule, unsigned growth, bool checkpoint) {
         auto *branch = compile(rule);
         const auto before = live_nodes_;
+        auto *old = checkpoint ? copy_node(root) : nullptr;
         merge(root, branch, true);
+        if (old) {
+            if (live_nodes_ - 1 <= before || live_nodes_ - 1 - before <= growth) {
+                free_node(old);
+            } else {
+                // Count nodes that would die on commit without recycling them
+                // until the split decision is made.
+                Node *released = nullptr;
+                std::size_t count = 0;
+                unlink_checkpoint(old, released, count);
+                const auto after = live_nodes_ - count;
+                if (after > before && after - before > growth) {
+                    while (released) {
+                        auto *node = released;
+                        released = node->next_free;
+                        node->encoded = unresolved;
+                        for (unsigned i = 0; i < node->edge_count; ++i) ++node->edges[i].child->references;
+                    }
+                    free_node(root);
+                    root = old;
+                    return after - before;
+                }
+                while (released) {
+                    auto *node = released;
+                    released = node->next_free;
+                    free_node<false>(node);
+                }
+            }
+        }
         return live_nodes_ > before ? live_nodes_ - before : 0;
     }
 

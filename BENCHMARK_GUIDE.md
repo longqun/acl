@@ -44,7 +44,7 @@ taskset -c 0 ./build/benchmark_classbench --max-index-bytes=16777216 \
 
 固定字段顺序和批量时，可以分别比较构建峰值 RSS、最终索引与吞吐。图解附录用同一份 `fw1_10K` 测了默认、16 MiB 和 6 MiB 三种预算。[对照数据和复现命令](ACL_MATCHING_FLOW.md#c-固定字段顺序实测索引预算)
 
-程序同时输出 `acl_scalar` 和 `acl_native`。前者指定标量，后者默认选择 CPU 支持的批量实现。`--native-algorithm` 接受 `scalar`、`sse`、`avx2`、`avx512x16`、`avx512` 和 `auto`。`avx512-idle` 与 `avx512x16-idle` 显式启用无掩码的转移表 gather。`avx512-refill`、`avx2-refill` 和 `sse-refill` 是对应算法的别名。指定的指令集不可用时走标量。[各批量大小的内核选择](ARCHITECTURE.md#批量分派)
+程序同时输出 `acl_scalar` 和 `acl_native`。前者指定标量，后者默认选择 CPU 支持的批量实现。`--native-algorithm` 接受 `scalar`、`sse`、`avx2`、`avx512x16`、`avx512` 和 `auto`。`avx512-idle` 与 `avx512x16-idle` 显式启用无掩码的转移表 gather。`avx512x32-pair` 启用 X32 单类别双组归并，`avx512x32-first-gather` 启用 X32 首字段 4 字节 gather。`avx512-refill`、`avx2-refill` 和 `sse-refill` 是对应算法的别名。指定的指令集不可用时走标量。[各批量大小的内核选择](ARCHITECTURE.md#批量分派)
 
 `--burst=N` 为 `trie_batch` 和 `acl_native` 设置每次调用的报文数上限，最后一批可更短。单线程默认以整条 trace 为一次批量调用，`trie_single` 逐包调用，`acl_scalar` 每轮仍传入整条 trace。测量多 Trie 遍历顺序时，可用 `--burst=64` 和 `--burst=256` 比较 `acl_native`。IPv4 适配器内部以最多 64 条一批打包五元组。
 

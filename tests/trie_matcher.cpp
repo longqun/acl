@@ -250,6 +250,7 @@ void batch_across_tries() {
         std::vector<uint32_t> actual(scalar.size() + 1);
         for (const auto algorithm : {Algorithm::Automatic, Algorithm::Avx512, Algorithm::Avx512X16,
                                      Algorithm::Avx512Idle, Algorithm::Avx512X16Idle,
+                                     Algorithm::Avx512X32Pair, Algorithm::Avx512X32FirstGather,
                                      Algorithm::Avx512Refill, Algorithm::Avx2, Algorithm::Avx2Refill,
                                      Algorithm::Sse, Algorithm::SseRefill}) {
             for (const unsigned count : {3, 4, 7, 8, 12, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 255, 256, 257, 265}) {
@@ -400,7 +401,7 @@ void field_order_semantics() {
 
     const auto fallback = any_rule(7, 100);
     trie.build(&fallback, 1, wire_order);
-    require(trie.index_bytes() == 8480,
+    require(trie.index_bytes() == 8240,
             "catch-all index should contain the dense root, idle entries and match records");
     auto last_protocol = key;
     last_protocol.protocol = UINT8_MAX;
@@ -644,7 +645,7 @@ void native_vector_batches() {
     }
     for (const auto algorithm : {Algorithm::Scalar, Algorithm::Sse, Algorithm::SseRefill, Algorithm::Avx2,
                                  Algorithm::Avx2Refill, Algorithm::Avx512X16, Algorithm::Avx512,
-                                 Algorithm::Avx512Idle, Algorithm::Avx512X16Idle,
+                                 Algorithm::Avx512Idle, Algorithm::Avx512X16Idle, Algorithm::Avx512X32Pair,
                                  Algorithm::Avx512Refill, Algorithm::Automatic, static_cast<Algorithm>(UINT8_MAX)}) {
         for (const unsigned count : {3, 4, 7, 8, 15, 16, 17, 24, 31, 32, 33, 47, 64, 255, 256, 257, 549}) {
             std::array<uint32_t, 550> results;
@@ -654,6 +655,17 @@ void native_vector_batches() {
                 require(results[i] == (keys[i] == hit ? 91u : 0u), "vector batch changed a scalar classification");
             }
             require(results[count] == UINT32_MAX, "vector tail wrote beyond the last key");
+        }
+        for (const unsigned categories : {4, 8, 12, 16}) {
+            std::vector<uint32_t> results(keys.size() * categories + 1, UINT32_MAX);
+            acl.classify(keys.data(), results.data(), keys.size(), categories, algorithm);
+            for (unsigned i = 0; i < keys.size(); ++i) {
+                const auto first = results.begin() + i * categories;
+                require(first[0] == (keys[i] == hit ? 91u : 0u) &&
+                        std::all_of(first + 1, first + categories, [](uint32_t value) { return value == 0; }),
+                        "single-category indexes must pad additional result categories with zero");
+            }
+            require(results.back() == UINT32_MAX, "category padding wrote beyond the last key");
         }
     }
 }
@@ -671,7 +683,7 @@ void native_refill_offsets() {
     acl.add_rules(rules.data(), rules.size());
     acl.build(config);
 
-    const uint8_t early_miss = 17;
+    const uint8_t early_miss[]{17, 0, 0, 0};
     std::array<std::array<uint8_t, 13>, 265> wire{};
     std::array<const uint8_t *, wire.size()> keys;
     std::array<uint32_t, wire.size()> expected;
@@ -683,12 +695,13 @@ void native_refill_offsets() {
         wire[i][0] = 6;
         wire[i][12] = first_group_miss ? 255 : uint8_t(20 + tag);
         wire[i][4] = second_group_miss ? 255 : uint8_t(100 + tag);
-        keys[i] = root_miss ? &early_miss : wire[i].data();
+        keys[i] = root_miss ? early_miss : wire[i].data();
         expected[i] = root_miss || first_group_miss || second_group_miss ? 0 : uint32_t(tag + 1);
     }
 
     // A miss in the first group restarts its slot at offset 9 while another slot reads offset 1.
-    for (auto algorithm : {Algorithm::Avx512X16, Algorithm::Avx512, Algorithm::Avx512X16Idle, Algorithm::Avx512Idle}) {
+    for (auto algorithm : {Algorithm::Avx512X16, Algorithm::Avx512, Algorithm::Avx512X16Idle,
+                           Algorithm::Avx512Idle, Algorithm::Avx512X32Pair, Algorithm::Avx512X32FirstGather}) {
         for (unsigned count : {16, 17, 32, 33, 63, 64, 65, 255, 256, 257, 265}) {
             std::array<uint32_t, keys.size() + 1> actual;
             actual.fill(UINT32_MAX);

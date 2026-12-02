@@ -23,11 +23,12 @@ constexpr uint32_t lane_indices[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 
 template <bool Wide> struct VectorType { using Type = __m256i; };
 template <> struct VectorType<true> { using Type = __m512i; };
 
-template <bool Wide, bool Unmasked = false>
+template <bool Wide, bool Unmasked = false, bool GatherFirst = false>
 struct Simd {
     using Vector = typename VectorType<Wide>::Type;
     static constexpr bool wide = Wide;
     static constexpr bool unmasked = Unmasked;
+    static constexpr bool gather_first = GatherFirst;
     static constexpr unsigned lanes = sizeof(Vector) / sizeof(uint32_t);
     static constexpr unsigned half = lanes / 2;
     static constexpr unsigned full = (1u << lanes) - 1;
@@ -119,20 +120,21 @@ struct Simd {
         if constexpr (Wide) return _mm512_i32gather_epi32(addr, table, sizeof(Transition));
         else return _mm256_mmask_i32gather_epi32(set32(0), full, addr, table, sizeof(Transition));
     }
+    template <unsigned Shift>
     static REFILL_TARGET Vector match_field(Vector indices, const void *field, unsigned mask, bool narrow) {
         if constexpr (Wide) {
             if (narrow) return _mm512_mask_i32gather_epi32(set32(0), mask,
-                _mm512_slli_epi32(indices, match_index_shift), field, match_gather_scale);
+                _mm512_slli_epi32(indices, Shift), field, match_gather_scale);
             const auto a = _mm512_cvtepu32_epi64(_mm512_castsi512_si256(indices));
             const auto b = _mm512_cvtepu32_epi64(_mm512_extracti64x4_epi64(indices, 1));
             const auto first = _mm512_mask_i64gather_epi32(_mm256_setzero_si256(), mask,
-                _mm512_slli_epi64(a, match_index_shift), field, match_gather_scale);
+                _mm512_slli_epi64(a, Shift), field, match_gather_scale);
             const auto second = _mm512_mask_i64gather_epi32(_mm256_setzero_si256(), mask >> half,
-                _mm512_slli_epi64(b, match_index_shift), field, match_gather_scale);
+                _mm512_slli_epi64(b, Shift), field, match_gather_scale);
             return _mm512_inserti64x4(_mm512_castsi256_si512(first), second, 1);
         } else {
             return _mm256_mmask_i32gather_epi32(set32(0), mask,
-                _mm256_slli_epi32(indices, match_index_shift), field, match_gather_scale);
+                _mm256_slli_epi32(indices, Shift), field, match_gather_scale);
         }
     }
 };
@@ -174,14 +176,21 @@ REFILL_TARGET void start_flows(TrieFlow &search, Flow<S> &flow, unsigned slots) 
     flow.pointers_a = S::expand_pointers(flow.pointers_a, lower, search.keys + first);
     flow.pointers_b = S::expand_pointers(flow.pointers_b, slots >> S::half,
         search.keys + first + __builtin_popcount(lower));
-    uint32_t roots[S::lanes];
-    for (unsigned lane = 0; lane < starting; ++lane) {
-        // The first input field is a byte. It may be the only readable byte of a miss.
-        roots[lane] = search.trie.root + search.keys[first + lane][search.trie.offsets[0]];
-    }
     const auto ids = S::add(S::set32(first), S::load(lane_indices));
     flow.packets = S::expand_indices(flow.packets, slots, ids);
-    const auto addresses = S::load_roots(slots, roots);
+    typename S::Vector addresses;
+    if constexpr (S::gather_first) {
+        const auto offset = S::set64(search.trie.offsets[0]);
+        const auto input = S::gather_words_at(flow.pointers_a, flow.pointers_b, slots, offset, offset);
+        addresses = S::add(S::set32(search.trie.root), S::mask_and(input, S::set32(255)));
+    } else {
+        uint32_t roots[S::lanes];
+        for (unsigned lane = 0; lane < starting; ++lane) {
+            // The first input field is a byte. It may be the only readable byte of a miss.
+            roots[lane] = search.trie.root + search.keys[first + lane][search.trie.offsets[0]];
+        }
+        addresses = S::load_roots(slots, roots);
+    }
     flow.low = S::gather_transition(search.low, addresses, slots, flow.low);
     flow.high = S::gather_transition(search.high, addresses, slots, flow.high);
     if (!flow.active) {
@@ -270,36 +279,63 @@ REFILL_TARGET void traverse(TrieFlow &search, Flow<S> &a, Flow<S> &b) {
     }
 }
 
-template <typename S>
-REFILL_TARGET void resolve(const RuntimeIndex &index, const MatchResult *matches,
-                           const VectorMatchIndices &indices, uint32_t *results, unsigned count) {
-    const bool narrow = index.bytes <= match_offset_32bit_limit;
-    if (!S::wide && !narrow) {
-        for (unsigned i = 0; i < count; ++i) results[i] = resolve_match(index, matches, indices, i);
-        return;
-    }
-    for (unsigned first = 0; first < count; first += S::lanes) {
-        const auto mask = (1u << std::min(S::lanes, count - first)) - 1;
+template <typename S, bool PairResults, unsigned Shift>
+REFILL_TARGET void resolve_single(unsigned trie_count, const uint32_t *value_table, const int32_t *priority_table,
+                                  const VectorMatchIndices &indices, uint32_t *results, unsigned count, bool narrow) {
+    const auto lanes = [&](unsigned first, unsigned mask) REFILL_TARGET {
         auto hit = S::load_indices(indices[0] + first, mask);
-        auto values = S::match_field(hit, matches->values.data(), mask, narrow);
-        if (index.trie_count > 1) {
-            auto weights = S::match_field(hit, matches->priorities.data(), mask, narrow);
-            for (unsigned i = 1; i < index.trie_count; ++i) {
+        auto values = S::template match_field<Shift>(hit, value_table, mask, narrow);
+        if (trie_count > 1) {
+            auto weights = S::template match_field<Shift>(hit, priority_table, mask, narrow);
+            for (unsigned i = 1; i < trie_count; ++i) {
                 hit = S::load_indices(indices[i] + first, mask);
-                const auto next = S::match_field(hit, matches->values.data(), mask, narrow);
-                const auto weight = S::match_field(hit, matches->priorities.data(), mask, narrow);
+                const auto next = S::template match_field<Shift>(hit, value_table, mask, narrow);
+                const auto weight = S::template match_field<Shift>(hit, priority_table, mask, narrow);
                 const auto wins = S::at_least(weight, weights);
                 values = S::replace(values, wins, next);
                 weights = S::replace(weights, wins, weight);
             }
         }
-        S::store_results(results + first, mask, values);
+        return values;
+    };
+    unsigned first = 0;
+    if constexpr (PairResults) {
+        for (; first + 2 * S::lanes <= count; first += 2 * S::lanes) {
+            const auto a = lanes(first, S::full);
+            const auto b = lanes(first + S::lanes, S::full);
+            S::store_results(results + first, S::full, a);
+            S::store_results(results + first + S::lanes, S::full, b);
+        }
+    }
+    for (; first < count; first += S::lanes) {
+        const auto mask = (1u << std::min(S::lanes, count - first)) - 1;
+        S::store_results(results + first, mask, lanes(first, mask));
     }
 }
 
-template <typename S>
+template <typename S, bool PairResults>
+REFILL_TARGET void resolve(const RuntimeIndex &index, const MatchTable &matches,
+                           const VectorMatchIndices &indices, uint32_t *results, unsigned count) {
+    if (matches.compact) {
+        const auto *table = matches.single();
+        static_assert(sizeof(SingleMatch) == match_gather_scale && address_mask <= INT32_MAX);
+        resolve_single<S, PairResults, 0>(index.trie_count, &table->value, &table->priority, indices, results,
+                                          count, true);
+        return;
+    }
+    const bool narrow = index.bytes <= match_offset_32bit_limit;
+    if (!S::wide && !narrow) {
+        for (unsigned i = 0; i < count; ++i) results[i] = resolve_match(index, matches, indices, i);
+        return;
+    }
+    const auto *table = matches.full();
+    resolve_single<S, PairResults, match_index_shift>(index.trie_count, table->values.data(), table->priorities.data(),
+                                                      indices, results, count, narrow);
+}
+
+template <typename S, bool PairResults = false>
 REFILL_TARGET __attribute__((force_align_arg_pointer))
-void search_refill(const RuntimeIndex &index, const MatchResult *matches,
+void search_refill(const RuntimeIndex &index, const MatchTable &matches,
                    const uint8_t *const *keys, uint32_t *results, std::size_t count, unsigned categories) {
     VectorMatchIndices indices;
     using Group = Flow<S>;
@@ -319,8 +355,8 @@ void search_refill(const RuntimeIndex &index, const MatchResult *matches,
             TrieFlow trie{index.tries[i], low, high, keys, indices[i], batch};
             traverse<S>(trie, a, b);
         }
-        if (categories > 1) resolve_categories_avx512<S::wide>(index, matches, indices, results, batch, categories);
-        else resolve<S>(index, matches, indices, results, batch);
+        if (categories > 1) resolve_categories_avx512<S::wide>(index, matches.full(), indices, results, batch, categories);
+        else resolve<S, PairResults>(index, matches, indices, results, batch);
         keys += batch;
         results += batch * categories;
         count -= batch;
@@ -331,18 +367,32 @@ void search_refill(const RuntimeIndex &index, const MatchResult *matches,
 
 } // namespace
 
-void classify_avx512_refill(const RuntimeIndex &index, const MatchResult *matches,
+void classify_avx512_refill(const RuntimeIndex &index, const MatchTable &matches,
                             const uint8_t *const *keys, uint32_t *results, std::size_t count,
                             unsigned categories, bool wide) {
     if (wide) search_refill<Simd<true>>(index, matches, keys, results, count, categories);
     else search_refill<Simd<false>>(index, matches, keys, results, count, categories);
 }
 
-void classify_avx512_idle(const RuntimeIndex &index, const MatchResult *matches,
+void classify_avx512_idle(const RuntimeIndex &index, const MatchTable &matches,
                           const uint8_t *const *keys, uint32_t *results, std::size_t count,
                           unsigned categories, bool wide) {
     if (wide) search_refill<Simd<true, true>>(index, matches, keys, results, count, categories);
     else search_refill<Simd<false, true>>(index, matches, keys, results, count, categories);
+}
+
+void classify_avx512_pair(const RuntimeIndex &index, const MatchTable &matches,
+                          const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                          unsigned categories, bool wide) {
+    if (wide && categories == 1) search_refill<Simd<true>, true>(index, matches, keys, results, count, categories);
+    else classify_avx512_refill(index, matches, keys, results, count, categories, wide);
+}
+
+void classify_avx512_first_gather(const RuntimeIndex &index, const MatchTable &matches,
+                                  const uint8_t *const *keys, uint32_t *results, std::size_t count,
+                                  unsigned categories, bool wide) {
+    if (wide) search_refill<Simd<true, false, true>>(index, matches, keys, results, count, categories);
+    else classify_avx512_refill(index, matches, keys, results, count, categories, wide);
 }
 
 } // namespace cppacl::detail

@@ -153,7 +153,7 @@ void count_nodes(Node &node, IndexPlan &plan, bool root = false) {
         node.type = Match;
         node.entries = 1;
         ++plan.match;
-        plan.compact_bytes += align_to(sizeof(BuildMatch) * plan.categories, build_pool_alignment);
+        plan.compact_bytes += align_to(sizeof(SingleMatch) * plan.categories, build_pool_alignment);
         return;
     }
 
@@ -201,17 +201,21 @@ void count_nodes(Node &node, IndexPlan &plan, bool root = false) {
 
 class Writer {
 public:
-    Writer(const IndexPlan &plan, Transition *table, MatchResult *matches)
+    Writer(const IndexPlan &plan, Transition *table, std::byte *matches)
         : qrange_(plan.dfa), single_(plan.dfa + plan.qrange), table_(table), matches_(matches),
           categories_(plan.categories) {}
 
     Transition emit(Node &node) {
         if (node.encoded != unresolved) return node.encoded;
         if (node.type == Match) {
-            auto &out = matches_[match_];
-            for (unsigned i = 0; i < categories_; ++i) {
-                out.values[i] = node.match[i].value;
-                out.priorities[i] = node.match[i].priority;
+            if (categories_ == 1) {
+                reinterpret_cast<SingleMatch *>(matches_)[match_] = node.match[0];
+            } else {
+                auto &out = reinterpret_cast<MatchResult *>(matches_)[match_];
+                for (unsigned i = 0; i < categories_; ++i) {
+                    out.values[i] = node.match[i].value;
+                    out.priorities[i] = node.match[i].priority;
+                }
             }
             return node.encoded = transition(Match, match_++);
         }
@@ -260,7 +264,7 @@ private:
     uint32_t single_;
     uint32_t match_ = 1;
     Transition *table_;
-    MatchResult *matches_;
+    std::byte *matches_;
     unsigned categories_;
 };
 
@@ -277,7 +281,8 @@ IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_byt
     }
     plan.match_index = align_to(plan.entries, match_alignment / sizeof(Transition));
     const uint64_t match_offset = transition_table_offset + uint64_t{plan.match_index} * sizeof(Transition);
-    const uint64_t bytes = match_offset + uint64_t{plan.match} * sizeof(MatchResult) + match_alignment;
+    const auto match_size = categories == 1 ? sizeof(SingleMatch) : sizeof(MatchResult);
+    const uint64_t bytes = match_offset + uint64_t{plan.match} * match_size + match_alignment;
     if (bytes > std::numeric_limits<std::size_t>::max()) throw std::length_error("ACL index too large");
     if (max_bytes && bytes > max_bytes) throw IndexSizeLimit{};
     plan.bytes = bytes;
@@ -289,15 +294,20 @@ RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexP
     RuntimeIndex index;
     index.bytes = plan.bytes;
     index.trie_count = count;
+    index.compact_matches = plan.categories == 1;
     index.memory = allocate_zeroed_index_memory(index.bytes, allocation);
     auto *offsets = reinterpret_cast<uint32_t *>(index.memory.get());
     auto *table = reinterpret_cast<Transition *>(index.memory.get() + transition_table_offset);
     const auto match_offset = transition_table_offset + plan.match_index * sizeof(Transition);
-    auto *matches = reinterpret_cast<MatchResult *>(index.memory.get() + match_offset);
+    auto *matches = index.memory.get() + match_offset;
     std::uninitialized_default_construct_n(offsets, max_tries * offset_count);
     std::uninitialized_default_construct_n(table, plan.entries);
     std::fill_n(table, alphabet_size, no_match);
-    std::uninitialized_default_construct_n(matches, plan.match);
+    if (index.compact_matches) {
+        std::uninitialized_default_construct_n(reinterpret_cast<SingleMatch *>(matches), plan.match);
+    } else {
+        std::uninitialized_default_construct_n(reinterpret_cast<MatchResult *>(matches), plan.match);
+    }
     table[alphabet_size] = idle;
 
     Writer writer(plan, table, matches);

@@ -2,11 +2,12 @@
  * Portions based on DPDK ACL v25.11.
  * Copyright (c) 2010-2014 Intel Corporation. BSD-3-Clause, see LICENSE.
  */
-#include "acl_internal.h"
+#include "acl_vector_match.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 namespace cppacl::detail {
 namespace {
@@ -36,6 +37,21 @@ Transition step(const Transition *table, Transition current, uint8_t input) {
     return table[address];
 }
 
+Transition walk_trie(const Transition *table, const RuntimeIndex::Trie &trie,
+                     const uint8_t *key, std::size_t *reads = nullptr) {
+    auto current = table[trie.root + key[trie.offsets[0]]];
+    auto *offset = trie.offsets + 1;
+    while (!is_match(current)) {
+        auto word = read_group(key + *offset++);
+        for (unsigned byte = 0; byte < 4; ++byte) {
+            current = step(table, current, static_cast<uint8_t>(word));
+            word >>= 8;
+        }
+    }
+    if (reads) *reads += 1 + 4 * (offset - trie.offsets - 1);
+    return current;
+}
+
 const std::array<uint32_t, alphabet_size> idle_data{};
 
 struct alignas(16) Completion {
@@ -50,25 +66,18 @@ struct Search {
     Completion *completion;
 };
 
-} // namespace
-
-void RuntimeIndex::classify(const uint8_t *const *keys, uint32_t *results,
-                            std::size_t count, unsigned categories, VectorClassifier vector_classifier) const {
-    if (!count) return;
-    if (!trie_count) {
-        std::fill_n(results, count * categories, 0);
-        return;
-    }
-
-    const auto *table = transitions;
-    const auto *matches = reinterpret_cast<const MatchResult *>(
-        memory.get() + transition_table_offset + std::size_t{match_index} * sizeof(Transition));
-    if (count >= 4 && vector_classifier) {
-        const auto processed = vector_classifier(*this, matches, keys, results, count, categories);
-        keys += processed;
-        results += processed * categories;
-        count -= processed;
-        if (!count) return;
+template <typename Record>
+void classify_scalar(const RuntimeIndex &index, const Record *matches, const uint8_t *const *keys,
+                     uint32_t *results, std::size_t count, unsigned result_categories) {
+    constexpr bool single = std::is_same_v<Record, SingleMatch>;
+    const unsigned categories = single ? 1 : result_categories;
+    const auto trie_count = index.trie_count;
+    const auto *table = index.transitions;
+    if constexpr (single) {
+        if (count == 1 && trie_count == 1) {
+            results[0] = matches[walk_trie(table, index.tries[0], keys[0]) & address_mask].value;
+            return;
+        }
     }
     Completion pending[2];
     Search searches[2];
@@ -87,7 +96,7 @@ void RuntimeIndex::classify(const uint8_t *const *keys, uint32_t *results,
             queued->remaining = trie_count;
             queued->output = results + packet * categories;
         }
-        const auto &trie = tries[next_trie];
+        const auto &trie = index.tries[next_trie];
         const auto *data = keys[packet];
         search = {data, trie.offsets + 1, queued};
         if (++next_trie == trie_count) {
@@ -103,11 +112,16 @@ void RuntimeIndex::classify(const uint8_t *const *keys, uint32_t *results,
         --active;
         auto &done = *search.completion;
         const auto &match = matches[current & address_mask];
-        if (categories == 1) {
-            if (done.remaining == trie_count || done.priorities[0] <= match.priorities[0]) {
-                done.priorities[0] = match.priorities[0];
-                done.output[0] = match.values[0];
+        const auto select = [&](uint32_t value, int32_t priority) {
+            if (done.remaining == trie_count || done.priorities[0] <= priority) {
+                done.priorities[0] = priority;
+                done.output[0] = value;
             }
+        };
+        if constexpr (single) {
+            select(match.value, match.priority);
+        } else if (categories == 1) {
+            select(match.values[0], match.priorities[0]);
         } else if (done.remaining == trie_count) {
             for (unsigned i = 0; i < categories; i += 4) {
                 done.priorities[i] = match.priorities[i];
@@ -162,23 +176,52 @@ void RuntimeIndex::classify(const uint8_t *const *keys, uint32_t *results,
     }
 }
 
+void classify_padded(const RuntimeIndex &index, const uint8_t *const *keys, uint32_t *results,
+                     std::size_t count, unsigned categories, VectorClassifier vector_classifier) {
+    uint32_t selected[vector_lookup_chunk];
+    while (count) {
+        const auto batch = std::min<std::size_t>(count, vector_lookup_chunk);
+        index.classify(keys, selected, batch, 1, vector_classifier);
+        std::fill_n(results, batch * categories, 0);
+        for (std::size_t i = 0; i < batch; ++i) results[i * categories] = selected[i];
+        keys += batch;
+        results += batch * categories;
+        count -= batch;
+    }
+}
+
+} // namespace
+
+void RuntimeIndex::classify(const uint8_t *const *keys, uint32_t *results,
+                            std::size_t count, unsigned categories, VectorClassifier vector_classifier) const {
+    if (!count) return;
+    if (!trie_count) {
+        std::fill_n(results, count * categories, 0);
+        return;
+    }
+    if (compact_matches && categories > 1) {
+        classify_padded(*this, keys, results, count, categories, vector_classifier);
+        return;
+    }
+    const MatchTable matches{memory.get() + transition_table_offset + std::size_t{match_index} * sizeof(Transition),
+                             compact_matches};
+    if (count >= 4 && vector_classifier) {
+        const auto processed = vector_classifier(*this, matches, keys, results, count, categories);
+        keys += processed;
+        results += processed * categories;
+        count -= processed;
+        if (!count) return;
+    }
+    if (matches.compact) classify_scalar(*this, matches.single(), keys, results, count, categories);
+    else classify_scalar(*this, matches.full(), keys, results, count, categories);
+}
+
 double RuntimeIndex::cost(const std::vector<const uint8_t *> &keys) const {
     if (!trie_count || keys.empty()) return 0;
     std::size_t reads = 0;
     for (const auto *key : keys) {
         for (std::size_t i = 0; i < trie_count; ++i) {
-            const auto &trie = tries[i];
-            auto current = transitions[trie.root + key[trie.offsets[0]]];
-            const auto *offset = trie.offsets + 1;
-            ++reads;
-            while (!is_match(current)) {
-                auto word = read_group(key + *offset++);
-                for (unsigned byte = 0; byte < 4; ++byte) {
-                    current = step(transitions, current, static_cast<uint8_t>(word));
-                    word >>= 8;
-                }
-                reads += 4;
-            }
+            walk_trie(transitions, tries[i], key, &reads);
         }
     }
     return double(reads) / double(keys.size()) + std::log2(double(bytes) / sizeof(Transition) + 1.0);

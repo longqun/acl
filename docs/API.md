@@ -117,4 +117,4 @@ int main() {
 
 在 Linux 上，`AclContext(max_rules, rule_fields, socket_id)` 可指定用于内部上下文、规则和索引的 NUMA 节点。`acl_socket_any` 使用默认分配。也可传入自定义 `std::pmr::memory_resource`，其生命周期须覆盖上下文。通过 `AclConfig::index_pages` 或 `TrieMatcher::build()` 的第五个参数传入 `IndexPagePolicy::PreferHugePages`，可为大型索引申请 Linux 透明大页。小索引或映射失败时使用常规分配，独立映射也应用显式指定的 NUMA 策略。[大页基准](../BENCHMARK_GUIDE.md#测试索引大页)
 
-`TrieMatcher::match()` 使用标量查询，`classify()` 每次最多打包 64 条再自动分派。`AclContext::classify()` 可通过 `AclAlgorithm` 指定算法。`Avx512Idle` 和 `Avx512X16Idle` 可显式启用无掩码的转移表 gather，分别对应常规 AVX-512 和固定 X16 批量分派。`Avx512Refill`、`Avx2Refill` 和 `SseRefill` 是相应入口的别名。请求的指令集不可用或批次小于 4 条时使用标量。各向量路径均支持 1、4、8、12 和 16 个类别。[批量分派](../ARCHITECTURE.md#批量分派)
+`TrieMatcher::match()` 使用标量查询，`classify()` 每次最多打包 64 条再自动分派。`AclContext::classify()` 可通过 `AclAlgorithm` 指定算法。`Avx512Idle` 和 `Avx512X16Idle` 可显式启用无掩码的转移表 gather，分别对应常规 AVX-512 和固定 X16 批量分派。`Avx512X32Pair` 在 X32 单类别路径每轮归并两组结果。`Avx512X32FirstGather` 允许 X32 用一次向量 gather 读取各报文的首字段。选择该算法时，每个键从首字段偏移起必须有连续 4 字节可读，包括首字段立即未命中的键。`Avx512Refill`、`Avx2Refill` 和 `SseRefill` 是相应入口的别名。请求的指令集不可用或批次小于 4 条时使用标量。各向量路径均支持 1、4、8、12 和 16 个类别。[批量分派](../ARCHITECTURE.md#批量分派)
