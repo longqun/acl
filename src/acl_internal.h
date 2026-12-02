@@ -186,6 +186,11 @@ struct Edge {
     Node *child;
 };
 
+struct BuildMatch {
+    uint32_t value;
+    int32_t priority;
+};
+
 struct Node {
     ByteMask bytes;
     Edge *edges;
@@ -195,7 +200,7 @@ struct Node {
     uint16_t min_add;
     uint16_t entries;
     NodeType type;
-    MatchResult *match;
+    BuildMatch *match;
     // Recycled nodes store a free-list link. Compaction reuses it to forward nodes.
     union {
         Transition encoded;
@@ -274,9 +279,10 @@ struct IndexPlan {
     std::size_t match_index = 0;
     std::size_t bytes = 0;
     uint64_t compact_bytes = 0;
+    unsigned categories = 0;
 };
 
-IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes);
+IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes, unsigned categories);
 RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexPlan &plan,
                             const IndexAllocation &allocation);
 RuntimeIndex build_index(const Layout &layout, const std::vector<const Rule *> &rules,

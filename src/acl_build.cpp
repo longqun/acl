@@ -252,7 +252,7 @@ public:
         return node;
     }
 
-    MatchResult *match() { return allocate<MatchResult>(1, free_matches_); }
+    BuildMatch *match(unsigned categories) { return allocate<BuildMatch>(categories, free_matches_); }
     DenseEdgeMask *mask() { return allocate<DenseEdgeMask>(1, free_masks_); }
     Edge *edges(unsigned count) { return allocate<Edge>(count, free_edges_[edge_size_class(count)]); }
 
@@ -260,7 +260,7 @@ public:
         node->next_free = free_nodes_;
         free_nodes_ = node;
     }
-    void recycle(MatchResult *match) { put(match, free_matches_); }
+    void recycle(BuildMatch *match) { put(match, free_matches_); }
     void recycle(DenseEdgeMask *mask) { put(mask, free_masks_); }
     void recycle(Edge *edges, unsigned count) { put(edges, free_edges_[edge_size_class(count)]); }
 
@@ -307,7 +307,7 @@ private:
 };
 
 #if defined(__linux__)
-Node *copy_for_index(Node &node, Pool &compact) {
+Node *copy_for_index(Node &node, Pool &compact, unsigned categories) {
     // Index planning marks every reachable node. Reuse the mark and the
     // free-list link to forward shared nodes without a separate pointer map.
     if (!node.entries) return node.next_free;
@@ -319,8 +319,8 @@ Node *copy_for_index(Node &node, Pool &compact) {
     copy->edges = nullptr;
     copy->capacity = node.edge_count;
     if (node.match) {
-        copy->match = compact.match();
-        *copy->match = *node.match;
+        copy->match = compact.match(categories);
+        std::copy_n(node.match, categories, copy->match);
         copy->capacity = 0;
         copy->edge_count = 0;
     } else if (node.edge_count) {
@@ -333,7 +333,7 @@ Node *copy_for_index(Node &node, Pool &compact) {
                 *next = *mask;
                 edge.mask = EdgeMask::from_dense(next);
             }
-            edge.child = copy_for_index(*edge.child, compact);
+            edge.child = copy_for_index(*edge.child, compact, categories);
         }
     }
     return copy;
@@ -500,7 +500,7 @@ public:
             tries[count++] = candidate.trie;
             rules = remaining;
         }
-        const auto plan = plan_index(tries.data(), count, max_bytes);
+        const auto plan = plan_index(tries.data(), count, max_bytes, categories_);
 #if defined(__linux__)
         // The compact copy overlaps first with the build pool, then with
         // the index. Require an estimated saving of one slab in either phase.
@@ -509,7 +509,7 @@ public:
             Pool compact(pool_.available_bytes());
             if (compact.add_block(static_cast<std::size_t>(plan.compact_bytes))) {
                 for (unsigned i = 0; i < count; ++i) {
-                    tries[i].root = copy_for_index(*tries[i].root, compact);
+                    tries[i].root = copy_for_index(*tries[i].root, compact, categories_);
                 }
                 assert(compact.used_bytes() == plan.compact_bytes);
                 pool_.clear();
@@ -635,8 +635,8 @@ private:
             }
         }
         if (node->match) {
-            out->match = pool_.match();
-            *out->match = *node->match;
+            out->match = pool_.match(categories_);
+            std::copy_n(node->match, categories_, out->match);
         }
         return out;
     }
@@ -685,18 +685,15 @@ private:
         bool uses_a = false;
         bool uses_b = false;
         for (unsigned category = 0; category < categories_; ++category) {
-            uses_a |= a->match->priorities[category] > b->match->priorities[category];
-            uses_b |= a->match->priorities[category] < b->match->priorities[category];
+            uses_a |= a->match[category].priority > b->match[category].priority;
+            uses_b |= a->match[category].priority < b->match[category].priority;
         }
         if (!uses_b) return a;
         if (!uses_a) return b;
         auto *result = copy_node(a);
-        auto &match = *result->match;
         for (unsigned category = 0; category < categories_; ++category) {
-            if (match.priorities[category] < b->match->priorities[category]) {
-                match.priorities[category] = b->match->priorities[category];
-                match.values[category] = b->match->values[category];
-            }
+            auto &match = result->match[category];
+            if (match.priority < b->match[category].priority) match = b->match[category];
         }
         return result;
     }
@@ -880,11 +877,10 @@ private:
             merge(start, branch, true);
         }
 
-        auto *match = cursor->match = pool_.match();
+        auto *match = cursor->match = pool_.match(categories_);
         for (unsigned i = 0; i < categories_; ++i) {
             if (data.category_mask & (uint32_t{1} << i)) {
-                match->priorities[i] = data.priority;
-                match->values[i] = data.userdata;
+                match[i] = {data.userdata, data.priority};
             }
         }
         return root;

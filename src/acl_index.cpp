@@ -14,6 +14,7 @@ namespace {
 
 constexpr unsigned dfa_group = 64;
 constexpr unsigned qrange_limit = 5;
+constexpr unsigned sign_bit = alphabet_size / 2;
 constexpr std::size_t match_alignment = 16;
 
 using DenseTransitions = std::array<Transition, alphabet_size>;
@@ -46,36 +47,35 @@ DenseTransitions expand_edges(const Node &node, bool resolved) {
     return dense;
 }
 
-uint32_t write_ranges(const DenseTransitions &dense, Transition *out, [[maybe_unused]] unsigned entries) {
-    uint32_t bounds = signed_bounds_end;
-    unsigned range = 0;
-    auto previous = dense[128];
-    out[0] = previous;
-    for (unsigned i = 1; i < alphabet_size; ++i) {
-        const auto next = dense[i ^ 128];
-        if (next == previous) continue;
-        const auto shift = range * 8;
-        bounds = (bounds & ~(255u << shift)) | (((i - 1) ^ 128) << shift);
-        assert(range + 1 < entries);
-        out[++range] = next;
-        previous = next;
+template <typename Visit>
+void visit_bitmap_runs(const ByteMask &mask, bool selected, Visit visit) {
+    uint32_t previous = 0;
+    constexpr auto half = sign_bit / ByteMask::word_bits;
+    const uint32_t invert = selected ? 0 : UINT32_MAX;
+    // In signed byte order, the high half comes first.
+    for (unsigned i = 0; i < mask.words.size(); ++i) {
+        const auto bits = mask.words[(i + half) % mask.words.size()] ^ invert;
+        const uint32_t preceding = (bits << 1) | previous;
+        visit(i * ByteMask::word_bits, bits & ~preceding);
+        previous = bits >> (ByteMask::word_bits - 1);
     }
-    assert(range + 1 == entries);
-    return bounds;
+}
+
+template <typename Visit>
+void visit_interval_runs(ByteInterval range, Visit visit) {
+    // A partial interval spanning the sign boundary appears at both ends of the scan.
+    if (range.first < sign_bit && range.last >= sign_bit) {
+        visit(0);
+        if (range.first == 0 && range.last == alphabet_size - 1) return;
+    }
+    visit(range.first ^ sign_bit);
 }
 
 unsigned count_runs(const ByteMask &mask, bool selected) {
     unsigned runs = 0;
-    uint32_t previous = 0;
-    constexpr auto half = all_bytes.words.size() / 2;
-    // In signed byte order, the high half comes first.
-    for (std::size_t i = 0; i < mask.words.size(); ++i) {
-        const auto word = mask.words[(i + half) % mask.words.size()];
-        const uint32_t bits = selected ? word : ~word;
-        const uint32_t preceding = (bits << 1) | previous;
-        runs += __builtin_popcount(bits & ~preceding);
-        previous = bits >> (ByteMask::word_bits - 1);
-    }
+    visit_bitmap_runs(mask, selected, [&](unsigned, uint32_t starts) {
+        runs += __builtin_popcount(starts);
+    });
     return runs;
 }
 
@@ -87,14 +87,63 @@ unsigned count_fanout(const Node &node) {
         if (const auto *dense = mask.dense()) {
             runs += count_runs(dense->bytes, true);
         } else {
-            const auto range = mask.interval();
-            // A partial interval spanning the sign boundary appears at both ends of the scan.
-            const bool crosses_sign = range.first < alphabet_size / 2 && range.last >= alphabet_size / 2;
-            const bool covers_all = range.first == 0 && range.last == alphabet_size - 1;
-            runs += 1 + (crosses_sign && !covers_all);
+            visit_interval_runs(mask.interval(), [&](unsigned) { ++runs; });
         }
     }
     return runs;
+}
+
+uint32_t write_ranges(const Node &node, Transition *out) {
+    struct Run {
+        unsigned first;
+        Transition next;
+    };
+    std::array<Run, qrange_limit> runs;
+    unsigned count = 0;
+    const auto add_run = [&](unsigned first, Transition next) {
+        assert(count < runs.size());
+        runs[count++] = {first, next};
+    };
+    const auto add_bitmap = [&](const ByteMask &mask, bool selected, Transition next) {
+        visit_bitmap_runs(mask, selected, [&](unsigned base, uint32_t starts) {
+            while (starts) {
+                add_run(base + __builtin_ctz(starts), next);
+                starts &= starts - 1;
+            }
+        });
+    };
+
+    add_bitmap(node.bytes, false, no_match);
+    for (unsigned i = 0; i < node.edge_count; ++i) {
+        const auto &edge = node.edges[i];
+        const auto next = edge.child->encoded;
+        if (const auto *dense = edge.mask.dense()) {
+            add_bitmap(dense->bytes, true, next);
+        } else {
+            visit_interval_runs(edge.mask.interval(), [&](unsigned first) { add_run(first, next); });
+        }
+    }
+    assert(count == node.entries && count > 0);
+    for (unsigned i = 1; i < count; ++i) {
+        const auto run = runs[i];
+        auto j = i;
+        while (j && runs[j - 1].first > run.first) {
+            runs[j] = runs[j - 1];
+            --j;
+        }
+        runs[j] = run;
+    }
+    assert(runs[0].first == 0);
+
+    uint32_t bounds = signed_bounds_end;
+    out[0] = runs[0].next;
+    for (unsigned i = 1; i < count; ++i) {
+        out[i] = runs[i].next;
+        const auto shift = (i - 1) * 8;
+        const auto upper = (runs[i].first - 1) ^ sign_bit;
+        bounds = (bounds & ~(255u << shift)) | (upper << shift);
+    }
+    return bounds;
 }
 
 void count_nodes(Node &node, IndexPlan &plan, bool root = false) {
@@ -104,7 +153,7 @@ void count_nodes(Node &node, IndexPlan &plan, bool root = false) {
         node.type = Match;
         node.entries = 1;
         ++plan.match;
-        plan.compact_bytes += align_to(sizeof(MatchResult), build_pool_alignment);
+        plan.compact_bytes += align_to(sizeof(BuildMatch) * plan.categories, build_pool_alignment);
         return;
     }
 
@@ -153,12 +202,17 @@ void count_nodes(Node &node, IndexPlan &plan, bool root = false) {
 class Writer {
 public:
     Writer(const IndexPlan &plan, Transition *table, MatchResult *matches)
-        : qrange_(plan.dfa), single_(plan.dfa + plan.qrange), table_(table), matches_(matches) {}
+        : qrange_(plan.dfa), single_(plan.dfa + plan.qrange), table_(table), matches_(matches),
+          categories_(plan.categories) {}
 
     Transition emit(Node &node) {
         if (node.encoded != unresolved) return node.encoded;
         if (node.type == Match) {
-            matches_[match_] = *node.match;
+            auto &out = matches_[match_];
+            for (unsigned i = 0; i < categories_; ++i) {
+                out.values[i] = node.match[i].value;
+                out.priorities[i] = node.match[i].priority;
+            }
             return node.encoded = transition(Match, match_++);
         }
 
@@ -195,7 +249,7 @@ public:
                             dense.data() + group * dfa_group, dfa_group * sizeof(Transition));
             }
         } else {
-            auxiliary = write_ranges(expand_edges(node, true), out, node.entries);
+            auxiliary = write_ranges(node, out);
         }
         return node.encoded = transition(node.type, address, auxiliary);
     }
@@ -207,12 +261,14 @@ private:
     uint32_t match_ = 1;
     Transition *table_;
     MatchResult *matches_;
+    unsigned categories_;
 };
 
 } // namespace
 
-IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes) {
+IndexPlan plan_index(const BuildTrie *tries, unsigned count, std::size_t max_bytes, unsigned categories) {
     IndexPlan plan;
+    plan.categories = categories;
     for (unsigned i = 0; i < count; ++i) count_nodes(*tries[i].root, plan, true);
 
     plan.entries = plan.dfa + plan.qrange + plan.single + 1;

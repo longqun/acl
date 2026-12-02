@@ -444,6 +444,38 @@ void native_schedule_ranges() {
             "generic ranges must combine schedule windows with other fields");
 }
 
+void native_signed_byte_ranges() {
+    using Type = cppacl::FieldType;
+    using Algorithm = cppacl::AclAlgorithm;
+    std::array<std::array<uint8_t, 5>, 256> keys{};
+    std::array<const uint8_t *, keys.size()> data{};
+    for (unsigned byte = 0; byte < keys.size(); ++byte) {
+        keys[byte] = {6, 0, 0, 0, static_cast<uint8_t>(byte)};
+        data[byte] = keys[byte].data();
+    }
+    const auto check = [&](Type type, cppacl::FieldValue field, auto matches) {
+        const cppacl::AclConfig config{{{Type::Bitmask, 1, 0, 0, 0}, {type, 4, 1, 1, 1}}, 3};
+        const cppacl::AclRuleFor<2> rule{17, 5, 1, {{{6, 255}, field}}};
+        cppacl::AclContext acl(1, 2);
+        acl.add_rules(&rule, 1);
+        acl.build(config);
+        std::array<std::array<uint32_t, 4>, keys.size()> expected{};
+        for (unsigned byte = 0; byte < keys.size(); ++byte) {
+            if (matches(byte)) expected[byte] = {17, 0, 17, 0};
+        }
+        for (const auto algorithm : {Algorithm::Scalar, Algorithm::Automatic}) {
+            std::array<uint32_t, keys.size() * 4> results{};
+            acl.classify(data.data(), results.data(), keys.size(), 4, algorithm);
+            for (unsigned byte = 0; byte < keys.size(); ++byte) {
+                require(std::equal(expected[byte].begin(), expected[byte].end(), results.begin() + byte * 4),
+                        "signed QRANGE boundaries must preserve hits, misses and all result categories");
+            }
+        }
+    };
+    check(Type::Range, {0x70, 0x9f}, [](unsigned byte) { return byte >= 0x70 && byte <= 0x9f; });
+    check(Type::Bitmask, {0, 0x40}, [](unsigned byte) { return (byte & 0x40) == 0; });
+}
+
 void native_scalar_categories() {
     using Type = cppacl::FieldType;
     const cppacl::AclConfig config{{
@@ -776,6 +808,7 @@ int main() {
         build_pool_memory_limit();
         field_order_semantics();
         native_schedule_ranges();
+        native_signed_byte_ranges();
         native_scalar_categories();
         native_wide_range();
         native_wide_prefix();
