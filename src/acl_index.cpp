@@ -335,6 +335,8 @@ public:
                     out.values[i] = node.match[i].value;
                     out.priorities[i] = node.match[i].priority;
                 }
+                std::fill(out.values.begin() + categories_, out.values.end(), 0);
+                std::fill(out.priorities.begin() + categories_, out.priorities.end(), 0);
             }
             return node.encoded = transition(Match, match_++);
         }
@@ -375,6 +377,11 @@ public:
             auxiliary = write_ranges(node, out);
         }
         return node.encoded = transition(node.type, address, auxiliary);
+    }
+
+    bool complete(const IndexPlan &plan) const {
+        return dfa_ == plan.dfa && qrange_ == plan.dfa + plan.qrange &&
+               single_ == plan.entries - 1 && match_ == plan.match;
     }
 
 private:
@@ -422,25 +429,35 @@ RuntimeIndex generate_index(const BuildTrie *tries, unsigned count, const IndexP
     index.bytes = plan.bytes;
     index.trie_count = count;
     index.compact_matches = plan.categories == 1;
-    index.memory = allocate_zeroed_index_memory(index.bytes, allocation);
+    index.memory = allocate_index_memory(index.bytes, allocation);
     auto *offsets = reinterpret_cast<uint32_t *>(index.memory.get());
     auto *table = reinterpret_cast<Transition *>(index.memory.get() + transition_table_offset);
     const auto match_offset = transition_table_offset + plan.match_index * sizeof(Transition);
     auto *matches = index.memory.get() + match_offset;
     std::uninitialized_default_construct_n(offsets, max_tries * offset_count);
     std::uninitialized_default_construct_n(table, plan.entries);
+    // The writer assigns every planned transition and match record. Initialize
+    // the reserved entries, unused offsets and alignment bytes here.
+    std::memset(offsets, 0, transition_table_offset);
     std::fill_n(table, alphabet_size, no_match);
-    if (index.compact_matches) {
-        std::uninitialized_default_construct_n(reinterpret_cast<SingleMatch *>(matches), plan.match);
-    } else {
-        std::uninitialized_default_construct_n(reinterpret_cast<MatchResult *>(matches), plan.match);
-    }
     table[alphabet_size] = idle;
+    std::memset(table + plan.entries - 1, 0, (plan.match_index - plan.entries + 1) * sizeof(Transition));
+    std::memset(index.memory.get() + index.bytes - match_alignment, 0, match_alignment);
+    if (index.compact_matches) {
+        auto *records = reinterpret_cast<SingleMatch *>(matches);
+        std::uninitialized_default_construct_n(records, plan.match);
+        records[0] = {};
+    } else {
+        auto *records = reinterpret_cast<MatchResult *>(matches);
+        std::uninitialized_default_construct_n(records, plan.match);
+        records[0] = {};
+    }
 
     Writer writer(plan, table, matches);
     for (std::size_t i = 0; i < count; ++i) {
         index.tries[i].root = static_cast<uint32_t>(writer.emit(*tries[i].root)) & address_mask;
     }
+    assert(writer.complete(plan));
     for (std::size_t i = 0; i < count; ++i) {
         const auto &trie = tries[i];
         auto *input = offsets + i * offset_count;

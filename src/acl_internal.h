@@ -296,7 +296,7 @@ void classify_sse_refill(const RuntimeIndex &index, const MatchTable &matches,
 #endif
 
 std::unique_ptr<std::pmr::memory_resource> socket_memory(int socket_id);
-IndexBlock allocate_zeroed_index_memory(std::size_t bytes, const IndexAllocation &allocation);
+IndexBlock allocate_index_memory(std::size_t bytes, const IndexAllocation &allocation);
 
 struct IndexSizeLimit {};
 struct IndexPlan {

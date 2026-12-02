@@ -2,7 +2,6 @@
 
 #include <cerrno>
 #include <climits>
-#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -149,18 +148,16 @@ void IndexMemory::operator()(std::byte *memory) const {
 #endif
 }
 
-IndexBlock allocate_zeroed_index_memory(std::size_t bytes, const IndexAllocation &allocation) {
+IndexBlock allocate_index_memory(std::size_t bytes, const IndexAllocation &allocation) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (allocation.pages == IndexPagePolicy::PreferHugePages) {
         if (auto *index = map_large_index(bytes, allocation.socket_id)) {
-            // The fresh anonymous mapping already supplies zero-filled pages.
             return IndexBlock(index, IndexMemory{nullptr, bytes});
         }
     }
 #endif
     auto *resource = allocation.resource;
     auto *index = static_cast<std::byte *>(resource->allocate(bytes, cache_line));
-    std::memset(index, 0, bytes);
     return IndexBlock(index, IndexMemory{resource, bytes});
 }
 

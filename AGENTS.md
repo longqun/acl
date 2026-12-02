@@ -28,17 +28,17 @@ Intel(R) Xeon(R) Gold 6148 CPU @ 2.40GHz（x86_64），c++ (Ubuntu 13.1.0-8ubunt
 
 | 用例 | 规则 | 报文 | C++ 单条百万 QPS | C++ 批量百万 QPS | 原生标量百万 QPS | 原生自动百万 QPS | C++ 构建 ms | 原生构建 ms | C++ 运行时索引 MiB | C++ Trie 数 | 五元组顺序 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| acl1 | 753 | 8,140 | 11.21 | 30.79 | 19.64 | 40.88 | 3.40 | 3.00 | 0.21 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
-| acl1_100 | 99 | 1,000 | 12.18 | 27.24 | 23.85 | 39.61 | 0.56 | 0.55 | 0.05 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
-| acl1_1K | 917 | 9,380 | 9.67 | 28.11 | 15.03 | 38.91 | 5.13 | 5.67 | 0.37 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
-| acl1_5K | 4,415 | 45,600 | 8.98 | 29.76 | 16.29 | 39.31 | 30.60 | 31.24 | 3.89 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
-| acl1_10K | 9,603 | 97,000 | 8.27 | 27.25 | 15.11 | 28.64 | 78.55 | 75.70 | 5.93 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
-| fw1_100 | 93 | 920 | 11.51 | 27.12 | 23.53 | 42.62 | 2.67 | 3.03 | 0.23 | 1 | `proto,src-port,dst-port,dst-ip,src-ip` |
-| fw1_1K | 792 | 8,050 | 9.40 | 29.99 | 16.68 | 40.17 | 40.79 | 42.42 | 10.23 | 1 | `proto,dst-ip,src-port,dst-port,src-ip` |
-| fw1_5K | 4,653 | 46,700 | 7.52 | 14.12 | 10.11 | 21.27 | 143.70 | 143.76 | 26.16 | 2 | `proto,src-ip,dst-ip,src-port,dst-port` |
-| fw1_10K | 9,311 | 93,250 | 5.55 | 14.13 | 7.24 | 17.33 | 478.93 | 494.34 | 86.37 | 2 | `proto,src-ip,dst-ip,src-port,dst-port` |
-| ipc1_100 | 100 | 990 | 12.29 | 25.19 | 22.29 | 34.12 | 1.27 | 1.29 | 0.29 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
-| ipc1_1K | 938 | 9,380 | 9.23 | 26.42 | 17.34 | 35.89 | 23.57 | 24.77 | 4.41 | 1 | `proto,src-ip,dst-ip,src-port,dst-port` |
-| ipc1_5K | 4,460 | 44,790 | 7.57 | 26.35 | 13.29 | 24.74 | 199.66 | 207.12 | 46.66 | 1 | `proto,src-ip,dst-ip,src-port,dst-port` |
-| ipc1_10K | 9,037 | 90,640 | 5.64 | 15.87 | 7.13 | 16.14 | 118.09 | 114.51 | 16.32 | 2 | `proto,dst-ip,src-ip,src-port,dst-port` |
+| acl1 | 753 | 8,140 | 11.12 | 29.02 | 19.51 | 39.98 | 3.12 | 3.72 | 0.21 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
+| acl1_100 | 99 | 1,000 | 11.01 | 19.01 | 19.10 | 28.82 | 0.59 | 0.90 | 0.05 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
+| acl1_1K | 917 | 9,380 | 9.85 | 23.84 | 16.63 | 37.44 | 5.12 | 5.31 | 0.37 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
+| acl1_5K | 4,415 | 45,600 | 9.09 | 28.84 | 16.13 | 36.86 | 30.61 | 32.98 | 3.89 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
+| acl1_10K | 9,603 | 97,000 | 7.58 | 25.19 | 14.93 | 32.84 | 94.95 | 82.75 | 5.93 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
+| fw1_100 | 93 | 920 | 10.57 | 30.23 | 24.85 | 39.67 | 3.02 | 3.05 | 0.23 | 1 | `proto,src-port,dst-port,dst-ip,src-ip` |
+| fw1_1K | 792 | 8,050 | 9.24 | 28.30 | 16.61 | 36.32 | 43.83 | 49.16 | 10.23 | 1 | `proto,dst-ip,src-port,dst-port,src-ip` |
+| fw1_5K | 4,653 | 46,700 | 7.41 | 14.47 | 10.06 | 20.64 | 161.76 | 168.62 | 26.16 | 2 | `proto,src-ip,dst-ip,src-port,dst-port` |
+| fw1_10K | 9,311 | 93,250 | 3.97 | 11.76 | 7.04 | 15.25 | 518.42 | 515.63 | 86.37 | 2 | `proto,src-ip,dst-ip,src-port,dst-port` |
+| ipc1_100 | 100 | 990 | 11.64 | 26.39 | 22.42 | 37.15 | 1.22 | 1.26 | 0.29 | 1 | `proto,dst-ip,src-ip,src-port,dst-port` |
+| ipc1_1K | 938 | 9,380 | 9.57 | 29.23 | 16.85 | 35.83 | 23.22 | 26.94 | 4.41 | 1 | `proto,src-ip,dst-ip,src-port,dst-port` |
+| ipc1_5K | 4,460 | 44,790 | 7.62 | 26.71 | 13.42 | 33.00 | 216.03 | 221.99 | 46.66 | 1 | `proto,src-ip,dst-ip,src-port,dst-port` |
+| ipc1_10K | 9,037 | 90,640 | 5.55 | 16.52 | 7.02 | 17.50 | 123.93 | 117.52 | 16.32 | 2 | `proto,dst-ip,src-ip,src-port,dst-port` |
 <!-- classbench-baseline:end -->

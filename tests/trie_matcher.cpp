@@ -760,10 +760,12 @@ public:
     std::size_t last_bytes = 0;
     std::size_t last_alignment = 0;
     unsigned outstanding = 0;
+    unsigned char fill_byte = 0xa5;
 
 private:
     void *do_allocate(std::size_t bytes, std::size_t alignment) override {
         auto *block = std::pmr::new_delete_resource()->allocate(bytes, alignment);
+        std::memset(block, fill_byte, bytes);
         ++outstanding;
         last_block = static_cast<const std::byte *>(block);
         last_bytes = bytes;
@@ -780,6 +782,42 @@ private:
         return this == &other;
     }
 };
+
+void native_index_initializes_dirty_memory() {
+    using Type = cppacl::FieldType;
+    cppacl::AclConfig config{{{Type::Bitmask, 1, 0, 0, 0}, {Type::Mask, 4, 1, 1, 1}}};
+    const cppacl::AclRuleFor<2> rule{41, 5, 17, {{{6, 255}, {0x01020304, 32}}}};
+    const uint8_t hit[]{6, 1, 2, 3, 4};
+    const uint8_t miss = 17;
+    const uint8_t *keys[]{hit, &miss};
+
+    RecordingResource memory;
+    cppacl::AclContext acl(1, 2, &memory);
+    acl.add_rules(&rule, 1);
+    for (const unsigned categories : {1u, 3u}) {
+        config.categories = categories;
+        memory.fill_byte = 0xa5;
+        acl.build(config);
+        const std::vector<std::byte> expected(memory.last_block, memory.last_block + memory.last_bytes);
+        memory.fill_byte = 0x5a;
+        acl.build(config);
+        require(memory.last_bytes == expected.size() &&
+                    std::equal(expected.begin(), expected.end(), memory.last_block),
+                "the entire runtime index must be independent of previous allocation contents");
+
+        if (categories == 1) {
+            std::array<uint32_t, 2> results;
+            acl.classify(keys, results.data(), std::size(keys), 1);
+            require(results == std::array<uint32_t, 2>{41, 0},
+                    "compact results must initialize hits and misses");
+        } else {
+            std::array<uint32_t, 8> results;
+            acl.classify(keys, results.data(), std::size(keys), 4);
+            require(results == std::array<uint32_t, 8>{41, 0, 41, 0, 0, 0, 0, 0},
+                    "full results must initialize misses and unused categories");
+        }
+    }
+}
 
 void compact_native_rules_and_wire_offsets() {
     using Type = cppacl::FieldType;
@@ -869,6 +907,7 @@ int main() {
         native_wide_prefix();
         native_vector_batches();
         native_refill_offsets();
+        native_index_initializes_dirty_memory();
         compact_native_rules_and_wire_offsets();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

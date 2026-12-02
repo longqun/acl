@@ -41,7 +41,7 @@
 
 ## 索引和查询
 
-索引先统计 DFA、QRANGE、SINGLE 和 MATCH 需要的容量，再在一块 64 字节对齐的内存里直接生成偏移表、转移表和匹配记录。DFA 根表有 256 项，内部 DFA 对 64 项分组去重。QRANGE 直接从边的区间、位图和未覆盖字节提取最多五段转移，按有符号字节顺序写出。构建期匹配记录为每个配置类别分配一组 8 字节的结果和优先级。写入运行时索引时，单类别 MATCH 记录使用 8 字节布局。多类别索引使用 128 字节记录，未配置的类别填零。节点类型通过按 32 位字统计 bitmap 中的连续区间决定，区间数超过五段就选 DFA。展开 DFA 转移时，只枚举 bitmap 的置位，并整块填充全部置位的字。索引生成先为父节点预留表项，解析子节点后一次写入转移。DFA 按 64 项分组复制到索引。Linux 上可按指定 NUMA 节点分配运行时内存，也支持调用方提供的内存资源。索引分配统一提供清零内存，匿名大页映射由操作系统初始化为零，其他分配在返回前清零。[DPDK 索引生成](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_gen.c) · [DPDK 按需清零](https://github.com/DPDK/dpdk/blob/v25.11/lib/eal/common/rte_malloc.c#L129-L155) · [DPDK FIB 宽度分派](https://github.com/DPDK/dpdk/blob/v25.11/lib/fib/dir24_8.c#L34-L95)
+索引先统计 DFA、QRANGE、SINGLE 和 MATCH 需要的容量，再在一块 64 字节对齐的内存里直接生成偏移表、转移表和匹配记录。DFA 根表有 256 项，内部 DFA 对 64 项分组去重。QRANGE 直接从边的区间、位图和未覆盖字节提取最多五段转移，按有符号字节顺序写出。构建期匹配记录为每个配置类别分配一组 8 字节的结果和优先级。写入运行时索引时，单类别 MATCH 记录使用 8 字节布局。多类别索引使用 128 字节记录，未配置的类别填零。节点类型通过按 32 位字统计 bitmap 中的连续区间决定，区间数超过五段就选 DFA。展开 DFA 转移时，只枚举 bitmap 的置位，并整块填充全部置位的字。索引生成先为父节点预留表项，解析子节点后一次写入转移。DFA 按 64 项分组复制到索引。Linux 上可按指定 NUMA 节点分配运行时内存，也支持调用方提供的内存资源。索引写入器直接填充规划好的转移和匹配表项，并初始化保留项、未用偏移、未配置类别及对齐区。普通页和调用方提供的内存可直接用于写出索引。[DPDK 索引生成](https://github.com/DPDK/dpdk/blob/v25.11/lib/acl/acl_gen.c) · [DPDK 按需清零](https://github.com/DPDK/dpdk/blob/v25.11/lib/eal/common/rte_malloc.c#L129-L155) · [DPDK FIB 宽度分派](https://github.com/DPDK/dpdk/blob/v25.11/lib/fib/dir24_8.c#L34-L95)
 
 `PreferHugePages` 从 Linux 读取透明大页尺寸，达到该尺寸的索引可用大页对齐的匿名映射。索引初始化前应用所需的 NUMA 策略和 `MADV_HUGEPAGE`，随后释放为对齐预留的地址空间。索引所有者释放此映射。遇到平台不支持、小于大页尺寸或映射申请失败，仍由原分配资源供给索引。[Linux 透明大页](https://docs.kernel.org/admin-guide/mm/transhuge.html)
 
